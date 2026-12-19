@@ -492,9 +492,19 @@ fn execute_moderation_plan(
         };
     }
 
+    // Explicitly install rustls's `ring` crypto provider so ureq 3.6+ uses ring without pulling
+    // aws-lc-sys / cmake into the CLI build.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .http_status_as_error(false)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::Rustls)
+                .build(),
+        )
         .build()
         .new_agent();
 
