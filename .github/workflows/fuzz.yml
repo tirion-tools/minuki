@@ -30,3 +30,9 @@ jobs:
           FUZZ_SECS: ${{ inputs.seconds || '120' }}
         run: |
           cargo +nightly fuzz run inspect_any -- -max_total_time="${FUZZ_SECS}" -max_len=8192
+      # Slow inputs only show up near the size of a full GitHub comment.
+      - name: Fuzz full-size inputs for slowdowns
+        env:
+          FUZZ_SECS: ${{ inputs.seconds || '120' }}
+        run: |
+          cargo +nightly fuzz run inspect_any -- -max_total_time="${FUZZ_SECS}" -max_len=262144 -len_control=0 -timeout=20
