@@ -14,9 +14,10 @@ Copy-paste social-engineering lures (ClickFix, FileFix, CrashFix) and living-off
 | `SigmaHQ/sigma` (`rules/windows/process_creation`, `rules/windows/powershell`, `rules/macos`, `rules/linux`) | New ClickFix, FileFix, CrashFix, PowerShell cradle, and shell execution rules |
 | `LOLBAS-Project/LOLBAS` (`yml/OSBinaries`, `yml/OSScripts`) | Newly documented Windows living-off-the-land download/execution binaries |
 | `infosecB/LOOBins` (`LOOBins/`) | macOS living-off-the-land binaries and Gatekeeper bypass primitives |
+| `GTFOBins/GTFOBins.github.io` (`_gtfobins/`) | Linux living-off-the-land download and execution primitives |
 | `PaloAltoNetworks/Unit42-timely-threat-intel` | Active ClickFix, KongTuke, Lumma, StealC, and AMOS campaign notes |
 | `Threatray/threat-research` | Emerging infostealer loaders and YARA signatures |
-| RustSec / Dependabot | Dependency advisories for `minuki-cli` (`libminuki` itself has zero runtime dependencies) |
+| RustSec / Dependabot | Dependency advisories for `libminuki` and `minuki-cli` (`libminuki` has zero network or C/FFI dependencies) |
 
 ## 3. Triage & Hardening Protocol
 

@@ -22,7 +22,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-USER_AGENT = "minuki-threat-watch/0.2"
+USER_AGENT = "minuki-threat-watch/0.5"
 API_BASE = "https://api.github.com"
 
 KEYWORDS_RE = re.compile(
@@ -52,6 +52,7 @@ SOURCES: list[WatchSource] = [
     WatchSource("LOLBAS (OSBinaries)", "LOLBAS-Project/LOLBAS", "yml/OSBinaries", False),
     WatchSource("LOLBAS (OSScripts)", "LOLBAS-Project/LOLBAS", "yml/OSScripts", False),
     WatchSource("LOOBins (macOS)", "infosecB/LOOBins", "LOOBins", False),
+    WatchSource("GTFOBins (Linux)", "GTFOBins/GTFOBins.github.io", "_gtfobins", False),
     WatchSource("Unit 42 Threat Intel", "PaloAltoNetworks/Unit42-timely-threat-intel", None, True),
     WatchSource("Threatray Research", "Threatray/threat-research", None, True),
 ]
