@@ -133,7 +133,7 @@ minuki check --document --stdin < comment.md
 ## Documentation
 
 - [docs/github-shield-setup.md](docs/github-shield-setup.md) — detailed Action setup, `MINUKI_BLOCK_TOKEN` permissions, and personal vs. org blocking.
-- [docs/threat-watch.md](docs/threat-watch.md) — daily upstream threat watch and LOLBin coverage audit.
+- [docs/threat-watch.md](docs/threat-watch.md) — daily automated upstream threat-watch sources.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — shared `libminuki` engine and pipeline design.
 - [ROADMAP.md](ROADMAP.md) — planned desktop clipboard guard (`minuki-desktop`) and email integration.
 - [SECURITY.md](SECURITY.md) — vulnerability reporting and verification.
