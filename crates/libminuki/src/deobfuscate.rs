@@ -142,6 +142,9 @@ fn is_ps_real_dq_escape(ch: char) -> bool {
 }
 
 fn strip_ps_backticks(input: &str, signals: &mut Vec<ObfuscationKind>) -> String {
+    if !input.contains('`') {
+        return input.to_string();
+    }
     let chars: Vec<char> = input.chars().collect();
     let n = chars.len();
     let mut out = String::with_capacity(input.len());
@@ -225,6 +228,9 @@ fn strip_ps_backticks(input: &str, signals: &mut Vec<ObfuscationKind>) -> String
 }
 
 fn strip_cmd_carets(input: &str, signals: &mut Vec<ObfuscationKind>) -> String {
+    if !input.contains('^') {
+        return input.to_string();
+    }
     let chars: Vec<char> = input.chars().collect();
     let n = chars.len();
     let mut out = String::with_capacity(input.len());
@@ -256,6 +262,9 @@ fn strip_cmd_carets(input: &str, signals: &mut Vec<ObfuscationKind>) -> String {
 }
 
 fn strip_posix_empty_quotes(input: &str, signals: &mut Vec<ObfuscationKind>) -> String {
+    if !input.contains("\"\"") && !input.contains("''") {
+        return input.to_string();
+    }
     let chars: Vec<char> = input.chars().collect();
     let n = chars.len();
     let mut out = String::with_capacity(input.len());
@@ -283,6 +292,9 @@ fn strip_posix_empty_quotes(input: &str, signals: &mut Vec<ObfuscationKind>) -> 
 }
 
 fn strip_posix_backslashes(input: &str, signals: &mut Vec<ObfuscationKind>) -> String {
+    if !input.contains('\\') {
+        return input.to_string();
+    }
     let mut out = String::with_capacity(input.len());
     let mut stripped_any = false;
     let mut in_single = false;
