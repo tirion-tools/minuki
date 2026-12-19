@@ -178,6 +178,9 @@ fn issue7_clickfix_bot_deletes_comment_and_blocks_user_in_org() {
             "github_pat_org_block",
             "--api-base",
             &server.base_url,
+            "--critical-action",
+            "delete",
+            "--block-user",
             "--json",
         ])
         .env("GITHUB_STEP_SUMMARY", &summary_file)
@@ -233,6 +236,9 @@ fn rapid_unobfuscated_bot_escalates_high_to_critical_and_blocks() {
             "github_pat_org_block",
             "--api-base",
             &server.base_url,
+            "--critical-action",
+            "delete",
+            "--block-user",
             "--json",
         ])
         .output()
@@ -361,6 +367,7 @@ fn malicious_issue_opened_closes_locks_and_blocks_user() {
             "github_pat_org_block",
             "--api-base",
             &server.base_url,
+            "--block-user",
             "--json",
         ])
         .output()
@@ -398,6 +405,9 @@ fn block_403_still_succeeds_comment_deletion_and_warns_clearly() {
             "ghs_only_default_token",
             "--api-base",
             &server.base_url,
+            "--critical-action",
+            "delete",
+            "--block-user",
             "--json",
         ])
         .output()
@@ -513,6 +523,7 @@ fn malicious_discussion_created_closes_locks_and_blocks_user() {
             "github_pat_org_block",
             "--api-base",
             &server.base_url,
+            "--block-user",
             "--json",
         ])
         .env("GITHUB_STEP_SUMMARY", &summary_file)
@@ -575,4 +586,38 @@ fn failed_content_moderation_exits_nonzero() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("content moderation failed"), "stderr={stderr}");
+}
+
+#[test]
+fn default_github_check_minimizes_without_blocking() {
+    let server = MockGitHubServer::start(204);
+
+    let out = minuki_cmd()
+        .args([
+            "github-check",
+            "--event-name",
+            "issue_comment",
+            "--event-path",
+            fixture_path("issue7_clickfix_bot.json").to_str().unwrap(),
+            "--token",
+            "ghs_mod_token",
+            "--block-token",
+            "github_pat_org_block",
+            "--api-base",
+            &server.base_url,
+            "--json",
+        ])
+        .output()
+        .expect("run minuki");
+
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["plan"]["effective_severity"], "critical");
+    assert_eq!(parsed["execution"]["content_status"], "minimized_as_spam");
+    assert_eq!(parsed["execution"]["block_status"], "skipped_disabled");
+
+    let reqs = server.take_requests();
+    assert_eq!(reqs.len(), 1, "expected only GraphQL minimize, got {reqs:?}");
+    assert_eq!(reqs[0].path, "/graphql");
+    assert!(reqs[0].body.contains("minimizeComment"));
 }
