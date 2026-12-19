@@ -1,0 +1,39 @@
+name: Minuki Threat Watch
+
+on:
+  schedule:
+    # Daily at 13:00 UTC (08:00 EST / 09:00 EDT) — quiet unless actionable hits appear
+    - cron: "0 13 * * *"
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: "Days back to scan upstream watch sources"
+        required: false
+        default: "2"
+      dry_run:
+        description: "Report findings in Job Summary without opening/updating a GitHub issue"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Scan upstream ClickFix / FileFix / LOLBin sources
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOOKBACK_DAYS: ${{ inputs.lookback_days || '2' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          ARGS=(--lookback-days "$LOOKBACK_DAYS" --open-issue)
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python3 scripts/threat_watch.py "${ARGS[@]}"
