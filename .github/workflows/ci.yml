@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "0 14 * * 1"
 
 permissions:
   contents: read
@@ -21,3 +23,13 @@ jobs:
         run: cargo test --workspace
       - name: Run release latency benchmark (< 1 ms p99 gate)
         run: cargo test --release -p libminuki --test bench_latency -- --nocapture
+
+  security-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: RustSec cargo-audit check
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

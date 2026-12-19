@@ -6,10 +6,10 @@
 
 *見抜き — seeing right through a disguise.*
 
-A static command deobfuscator and guard that catches obfuscated download-and-execute lures ("ClickFix", fake GitHub issue fixes, malicious copy-paste one-liners) across two surfaces powered by one Rust core:
+A static command deobfuscator and guard that catches obfuscated download-and-execute lures ("ClickFix", fake GitHub issue fixes, malicious copy-paste one-liners) powered by one Rust core (`libminuki`):
 
-1. **GitHub Repo Shield** — automatically detects, hides/deletes, and blocks malware bot replies on GitHub issues, PRs, and discussions within seconds of posting.
-2. **Desktop Clipboard & Terminal Guard (Windows & Linux)** — catches obfuscated or download-and-run commands copied to the clipboard or pasted into `Win+R`, PowerShell, `cmd`, or a Linux terminal, shows what the command actually downloads in plain language, and stops accidental execution.
+1. **GitHub Repo Shield (shipped)** — automatically detects, hides/deletes, and optionally blocks malware bot replies on GitHub issues, PR review comments, and discussions.
+2. **Desktop Clipboard & Terminal Guard (planned — see [ROADMAP.md](ROADMAP.md))** — will inspect commands copied to the clipboard or pasted into `Win+R`, PowerShell, `cmd`, or a Linux terminal, show what a command actually downloads in plain language, and stop accidental execution.
 
 ## Why
 
@@ -26,8 +26,8 @@ That payload pattern statically unfolds to downloading and executing a script fr
 ## Core Design Principles
 
 - **Static analysis only, never execution.** Deobfuscates strings, format operators, Base64, escapes, and pipelines purely by parsing; never invokes a shell or fetches the remote payload.
-- **One Rust core (`libminuki`), two products.** Both the GitHub shield and the desktop guard share the same parser, deobfuscator, ruleset, and red-team test corpus.
-- **Zero telemetry, offline-first.** The desktop guard runs 100% locally with no cloud lookups required. Optional domain-age / threat-feed enrichment is strictly opt-in for the server/GitHub shield.
+- **One Rust core (`libminuki`), shared across surfaces.** The shipped CLI and GitHub shield—and the planned desktop guard and Graphein email integration—share the same parser, deobfuscator, ruleset, and red-team test corpus.
+- **Zero telemetry, offline-first.** `libminuki` runs 100% locally with zero runtime network dependencies. Optional GitHub moderation API calls live only in `minuki-cli`.
 - **Calm, plain-language warnings.** Shows what a command actually resolves to ("This command downloads and runs code from `syslog[.]example`") without blaming the user.
 - **Honest about limits.** Stops copy-paste download-and-run lures and ClickFix attacks; it is not a replacement for OS sandboxing, antivirus, or patching.
 
