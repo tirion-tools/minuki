@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use crate::chain::{base_name, is_interpreter, is_python, runs_downloaded_file, skip_wrappers};
 use crate::credentials::credential_access_hits;
 use crate::deobfuscate::deobfuscate;
 use crate::installer::is_plain_allowlisted_install;
@@ -8,7 +9,7 @@ use crate::types::{
     UrlClassification,
 };
 use crate::unicode::normalize_unicode;
-use crate::urls::{defang_host, extract_urls};
+use crate::urls::{defang_host, extract_urls, is_private_unc_host, looks_like_bare_host_or_url};
 
 /// Safety valve only: the input limit already bounds the work. Hitting it marks the report as
 /// truncated, so snippets are never skipped silently.
@@ -138,7 +139,8 @@ fn run_command_inspection(
     cfg: &InspectConfig,
     external_lure: Option<String>,
 ) -> Report {
-    let deob = deobfuscate(text, cfg);
+    let joined = join_continued_lines(text);
+    let deob = deobfuscate(&joined, cfg);
 
     let mut obfuscations: Vec<ObfuscationKind> = unicode_signals.to_vec();
     for sig in &deob.signals {
@@ -312,7 +314,9 @@ fn run_command_inspection(
     // ------------------------------------------------------------------------
     if signals.has_defender_tamper
         || signals.has_credential_access
-        || (signals.has_exfil && (signals.has_credential_access || signals.has_webhook_url))
+        // A webhook address alone is configuration. It takes a command to send something there.
+        || (signals.has_exfil
+            && (signals.has_credential_access || (signals.has_webhook_url && signals.has_download)))
     {
         let mut reasons = Vec::new();
         if signals.has_defender_tamper {
@@ -394,6 +398,24 @@ fn run_command_inspection(
     }
 }
 
+/// Joins lines ending in a space and `^`, `\` or a backtick (cmd, POSIX and PowerShell line
+/// continuations), so a command and its operands are inspected together. The space is required
+/// because `C:\dir\` at the end of a line is a path.
+fn join_continued_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let before = body.strip_suffix(['^', '\\', '`']);
+        match before {
+            Some(rest) if body.len() < line.len() && rest.ends_with([' ', '\t']) => {
+                out.push_str(rest);
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
 // ============================================================================
 // Primitive Detection
 // ============================================================================
@@ -459,8 +481,7 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         ("downloaddata", "Net.WebClient.DownloadData"),
         ("net.webclient", "Net.WebClient"),
         ("/dev/tcp/", "/dev/tcp"),
-        ("urllib.request.urlopen", "python urllib"),
-        ("urllib2.urlopen", "python urllib2"),
+        (".urlopen(", "python urllib"),
         ("requests.get(", "python requests.get"),
     ] {
         if lower.contains(sub) {
@@ -583,11 +604,15 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
     }
 
     // PowerShell call operator `& (irm ...)` or `. (irm ...)`
-    if lower.contains("& (") || lower.contains("&(") {
-        if sig.has_download {
-            sig.has_exec = true;
-            push_hit(&mut sig.exec_hits, "PowerShell call operator &");
-        }
+    // (but not `a && (b)`, which is an ordinary subshell).
+    let has_call_operator = ["& (", "&("].iter().any(|op| {
+        lower
+            .match_indices(op)
+            .any(|(idx, _)| !lower[..idx].ends_with('&'))
+    });
+    if sig.has_download && has_call_operator {
+        sig.has_exec = true;
+        push_hit(&mut sig.exec_hits, "PowerShell call operator &");
     }
 
     // PowerShell `iex`-free execution: `[ScriptBlock]::Create(...)`
@@ -604,8 +629,10 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         push_hit(&mut sig.exec_hits, "PowerShell dynamic command lookup");
     }
 
-    // Python inline code execution (`python3 -c "import requests; exec(...)"`)
+    // Python inline code execution (`python3 -c "import requests; exec(...)"`). Requires `-c` or a
+    // here-document: tracebacks also name `subprocess.py` next to a URL.
     if (has_word(&lower, "python") || has_word(&lower, "python3"))
+        && (lower.contains(" -c") || lower.contains("<<"))
         && (lower.contains("exec(")
             || lower.contains("eval(")
             || lower.contains("os.system(")
@@ -613,6 +640,20 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
     {
         sig.has_exec = true;
         push_hit(&mut sig.exec_hits, "python exec");
+    }
+
+    // Node.js inline code that fetches and evaluates (`node -e "fetch(...).then(eval)"`)
+    if has_word(&lower, "node")
+        && (lower.contains(" -e") || lower.contains(" --eval"))
+        && (lower.contains("fetch(") || lower.contains("http.get(") || lower.contains("https.get("))
+        && (has_word(&lower, "eval")
+            || lower.contains("child_process")
+            || lower.contains("new function("))
+    {
+        sig.has_download = true;
+        sig.has_exec = true;
+        push_hit(&mut sig.download_hits, "node fetch");
+        push_hit(&mut sig.exec_hits, "node eval");
     }
 
     // macOS ClickFix / AMOS: `osascript -e 'do shell script ...'`
@@ -654,7 +695,9 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
     }
 
     // Download-then-execute chains (`certutil ... a.exe && a.exe`, `curl -o x ... && chmod +x x && ./x`, `&& start ...`)
-    if sig.has_download && has_chained_file_exec(&lower) {
+    if sig.has_download
+        && (lower.contains("com.apple.quarantine") || runs_downloaded_file(&lower))
+    {
         sig.has_exec = true;
         push_hit(&mut sig.exec_hits, "chained binary/script execution");
     }
@@ -725,8 +768,6 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
 
     // --- R5: Defender / AMSI / Gatekeeper tampering ---
     for (pat, label) in [
-        ("add-mppreference", "Add-MpPreference"),
-        ("set-mppreference", "Set-MpPreference"),
         ("amsiinitfailed", "AMSI bypass (amsiInitFailed)"),
         ("amsiutils", "AMSI bypass (AmsiUtils)"),
         ("sc stop windefend", "stop Windows Defender"),
@@ -736,6 +777,21 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         ("spctl --master-disable", "disable macOS Gatekeeper"),
     ] {
         if lower.contains(pat) {
+            sig.has_defender_tamper = true;
+            push_hit(&mut sig.r5_hits, label);
+        }
+    }
+
+    // Naming the cmdlet is a question; passing it parameters changes the configuration.
+    for (cmdlet, label) in [
+        ("add-mppreference", "Add-MpPreference"),
+        ("set-mppreference", "Set-MpPreference"),
+    ] {
+        if lower.match_indices(cmdlet).any(|(idx, _)| {
+            lower[idx + cmdlet.len()..]
+                .trim_start()
+                .starts_with(['-', '@'])
+        }) {
             sig.has_defender_tamper = true;
             push_hit(&mut sig.r5_hits, label);
         }
@@ -767,91 +823,140 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
 }
 
 fn detect_pipe_to_interpreter(lower: &str) -> Option<&'static str> {
+    let mut python_runs_input: Option<bool> = None;
     let mut search = lower;
     while let Some(pipe_idx) = search.find('|') {
-        let after = search[pipe_idx + 1..].trim_start();
+        let after = &search[pipe_idx + 1..];
         // Skip `||` boolean OR
-        if after.starts_with('|') {
-            search = &search[pipe_idx + 2..];
+        if let Some(rest) = after.strip_prefix('|') {
+            search = rest;
             continue;
         }
+        search = after;
         // Handle bash `|&` (pipe stdout+stderr into next command)
         let after = after.strip_prefix('&').unwrap_or(after).trim_start();
-        // Stop at the next pipe: `|sh|tee` still runs `sh`, and rescanning the rest of the input
-        // for every pipe would be quadratic.
-        let stage = after.split('|').next().unwrap_or("");
-        let mut tokens = stage.split_whitespace();
-        let Some(mut first) = tokens.next() else {
-            search = &search[pipe_idx + 1..];
+        // Stop at the end of this command: `|sh|tee` still runs `sh`, arguments on a later line
+        // belong to something else, and rescanning the rest for every pipe would be quadratic.
+        let stage = after.split(['|', '\n']).next().unwrap_or("");
+        let tokens: Vec<&str> = stage
+            .split_whitespace()
+            .take(MAX_STAGE_TOKENS)
+            .collect();
+        let Some(command) = tokens.get(skip_wrappers(&tokens)..).filter(|c| !c.is_empty()) else {
             continue;
         };
-        // Skip leading `sudo` / `doas` / `env`, their flags (including `-u root`), and `KEY=VAL`.
-        while matches!(first, "sudo" | "doas" | "env" | "/usr/bin/env") {
-            let wrapper = first;
-            first = "";
-            while let Some(next) = tokens.next() {
-                if next.starts_with('-') {
-                    let takes_value = match wrapper {
-                        "sudo" | "doas" => matches!(
-                            next,
-                            "-u" | "--user" | "-g" | "--group" | "-p" | "-C" | "-h" | "-r" | "-t" | "-U"
-                        ),
-                        _ => matches!(next, "-u" | "-C" | "-S"),
-                    };
-                    if takes_value {
-                        tokens.next();
-                    }
-                    continue;
-                }
-                if (wrapper == "env" || wrapper == "/usr/bin/env") && next.contains('=') {
-                    continue;
-                }
-                first = next;
-                break;
-            }
+        let base = base_name(command[0]).trim_matches(|c| matches!(c, ';' | ')' | '}' | '"' | '\''));
+        if matches!(base, "iex" | "invoke-expression") {
+            return Some("iex");
         }
-        // Strip leading path (`/bin/bash` -> `bash`) and trailing punctuation
-        let base = first
-            .rsplit('/')
-            .next()
-            .unwrap_or(first)
-            .trim_matches(|c| matches!(c, '"' | '\'' | ';' | ')' | '}'));
-
-        let matched = match base {
-            "sh" => Some("sh"),
-            "bash" => Some("bash"),
-            "zsh" => Some("zsh"),
-            "dash" => Some("dash"),
-            "ksh" => Some("ksh"),
-            "ash" => Some("ash"),
-            "python" | "python3" => {
-                // Read-only stdlib formatters (`python3 -m json.tool`, `-m pprint`) do not execute stdin.
-                let rest: Vec<&str> = tokens.collect();
-                let is_safe_formatter = rest
-                    .windows(2)
-                    .any(|w| w[0] == "-m" && matches!(w[1], "json.tool" | "pprint" | "html"))
-                    && !rest.iter().any(|t| *t == "-c" || t.starts_with("-c"));
-                if is_safe_formatter {
-                    None
-                } else {
-                    Some("python")
-                }
-            }
-            "perl" => Some("perl"),
-            "ruby" => Some("ruby"),
-            "node" => Some("node"),
-            "cmd" | "cmd.exe" => Some("cmd"),
-            "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => Some("powershell"),
-            "iex" | "invoke-expression" => Some("iex"),
-            "osascript" => Some("osascript"),
-            _ => None,
-        };
-        if matched.is_some() {
-            return matched;
+        if !is_interpreter(base) {
+            continue;
         }
-        search = &search[pipe_idx + 1..];
+        if is_python(base) {
+            // `-m json.tool` must come first: in `python3 - -m json.tool` Python runs its input.
+            let is_formatter = command.get(1) == Some(&"-m")
+                && matches!(
+                    command.get(2).map(|m| m.trim_end_matches([';', ')'])),
+                    Some("json.tool" | "pprint")
+                );
+            // `-c` code only reads its input, unless it has some way to execute or save it.
+            let is_reader = command.get(1) == Some(&"-c")
+                && !*python_runs_input.get_or_insert_with(|| python_code_can_execute(lower));
+            if is_formatter || is_reader {
+                continue;
+            }
+            return Some("python");
+        }
+        return Some(match base.strip_suffix(".exe").unwrap_or(base) {
+            "sh" => "sh",
+            "bash" => "bash",
+            "zsh" => "zsh",
+            "dash" => "dash",
+            "ksh" => "ksh",
+            "ash" => "ash",
+            "perl" => "perl",
+            "ruby" => "ruby",
+            "node" => "node",
+            "php" => "php",
+            "cmd" => "cmd",
+            "powershell" | "pwsh" => "powershell",
+            "osascript" => "osascript",
+            _ => "script interpreter",
+        });
     }
     None
+}
+
+/// Wrapper chains longer than this are not realistic.
+const MAX_STAGE_TOKENS: usize = 64;
+
+/// Deliberately broad: anything here keeps `| python3 -c ...` flagged.
+fn python_code_can_execute(lower: &str) -> bool {
+    [
+        "exec", "eval", "compile", "system", "popen", "subprocess", "spawn", "__", "getattr",
+        "marshal", "pickle", "importlib", "runpy", "ctypes", "open(", "write", "pty", "globals",
+        "builtins", "vars(",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
+
+/// `bash <(curl ...)`, `bash -x <(curl ...)`, `source <(wget ...)`, `python3 <(curl ...)`.
+/// `diff <(curl a) <(curl b)` only reads, so the command in front decides. Runs in linear time.
+fn runs_downloaded_process_substitution(lower: &str) -> bool {
+    let mut next_close = NextMatch::new(&[")"]);
+    let mut next_fetch = NextMatch::new(&["curl", "wget"]);
+    let mut command_start = 0usize;
+    let mut scanned = 0usize;
+    for (at, _) in lower.match_indices("<(") {
+        if let Some(sep) = lower[scanned..at].rfind(['\n', ';', '|', '&', '(']) {
+            command_start = scanned + sep + 1;
+        }
+        scanned = at;
+        let fetch = next_fetch.at_or_after(lower, at);
+        if fetch == usize::MAX {
+            return false;
+        }
+        if fetch > next_close.at_or_after(lower, at) {
+            continue;
+        }
+        let tokens: Vec<&str> = lower[command_start..at]
+            .split_whitespace()
+            .take(MAX_STAGE_TOKENS)
+            .collect();
+        let runs_it = tokens.get(skip_wrappers(&tokens)).is_some_and(|head| {
+            let base = base_name(head);
+            is_interpreter(base) || matches!(base, "source" | ".")
+        });
+        if runs_it {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remembers the next match of any pattern, so forward queries cost one pass in total.
+struct NextMatch {
+    patterns: &'static [&'static str],
+    found: Vec<Option<usize>>,
+}
+
+impl NextMatch {
+    fn new(patterns: &'static [&'static str]) -> Self {
+        Self {
+            patterns,
+            found: vec![None; patterns.len()],
+        }
+    }
+
+    fn at_or_after(&mut self, text: &str, from: usize) -> usize {
+        for (pattern, found) in self.patterns.iter().zip(&mut self.found) {
+            if found.is_none_or(|f| f < from) {
+                *found = Some(text[from..].find(pattern).map_or(usize::MAX, |i| from + i));
+            }
+        }
+        self.found.iter().flatten().copied().min().unwrap_or(usize::MAX)
+    }
 }
 
 fn has_shell_eval_or_subshell(lower: &str) -> bool {
@@ -861,136 +966,28 @@ fn has_shell_eval_or_subshell(lower: &str) -> bool {
         || lower.contains("zsh -c"))
         && (lower.contains("$(") || lower.contains('`'));
     let has_eval = has_word(lower, "eval") && (lower.contains("$(") || lower.contains('`'));
-    let has_proc_sub = (lower.contains("source <(")
-        || lower.contains(". <(")
-        || lower.contains("sh <(")
-        || lower.contains("bash <(")
-        || lower.contains("zsh <(")
-        || lower.contains("dash <(")
-        || lower.contains("ksh <("))
-        && (lower.contains("curl") || lower.contains("wget"));
-    has_c_exec || has_eval || has_proc_sub
+    has_c_exec || has_eval || runs_downloaded_process_substitution(lower)
 }
 
-fn has_chained_file_exec(lower: &str) -> bool {
-    if lower.contains("com.apple.quarantine") {
-        return true;
-    }
-    let mut saw_first = false;
-    for raw_seg in lower.split(['\n', ';', '&']) {
-        let seg = raw_seg.trim();
-        if seg.is_empty() {
-            continue;
-        }
-        if !saw_first {
-            saw_first = true;
-            continue;
-        }
-        let mut tokens = seg.split_whitespace();
-        let Some(mut first) = tokens.next() else {
-            continue;
-        };
-        while matches!(first, "sudo" | "doas" | "env" | "/usr/bin/env") {
-            let wrapper = first;
-            first = "";
-            while let Some(next) = tokens.next() {
-                if next.starts_with('-') {
-                    if matches!(wrapper, "sudo" | "doas")
-                        && matches!(next, "-u" | "--user" | "-g" | "--group" | "-p")
-                    {
-                        tokens.next();
-                    }
-                    continue;
-                }
-                if (wrapper == "env" || wrapper == "/usr/bin/env") && next.contains('=') {
-                    continue;
-                }
-                first = next;
-                break;
-            }
-        }
-        let first_clean = first.trim_matches(|c| matches!(c, '"' | '\''));
-        let base = first_clean.rsplit(['/', '\\']).next().unwrap_or(first_clean);
-        let has_arg = tokens.clone().next().is_some();
-
-        if first_clean.starts_with("./")
-            || first_clean.starts_with(".\\")
-            || first_clean.starts_with("/tmp/")
-            || first_clean.starts_with("/var/tmp/")
-            || first_clean.starts_with("/dev/shm/")
-            || (has_arg
-                && matches!(
-                    base,
-                    "sh" | "bash"
-                        | "zsh"
-                        | "dash"
-                        | "ksh"
-                        | "python"
-                        | "python3"
-                        | "perl"
-                        | "ruby"
-                        | "node"
-                        | "start"
-                        | "start-process"
-                        | "saps"
-                        | "invoke-item"
-                        | "ii"
-                        | "cmd"
-                        | "cmd.exe"
-                ))
-            || first_clean.ends_with(".exe")
-            || first_clean.ends_with(".ps1")
-            || first_clean.ends_with(".bat")
-            || first_clean.ends_with(".vbs")
-            || first_clean.ends_with(".msi")
-            || first_clean.ends_with(".sh")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Returns true only when `msiexec` / `msiexec.exe` receives a remote URL or UNC path in the
-/// same command segment (ignoring trailing `#` comments such as `# see https://docs.example`).
+/// Returns true only when `msiexec` receives a remote URL, host or UNC path as an operand, not when
+/// one merely appears nearby (`# see https://docs.example`).
 fn has_remote_msiexec(lower: &str) -> bool {
-    for raw_seg in lower.split(['\n', ';', '&', '|']) {
-        let seg = strip_inline_hash_comment(raw_seg);
-        if !(has_word(seg, "msiexec") || has_word(seg, "msiexec.exe")) {
-            continue;
-        }
-        if seg.contains("http://")
-            || seg.contains("https://")
-            || seg.contains("ftp://")
-            || seg.contains("\\\\")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn strip_inline_hash_comment(seg: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    for (idx, ch) in seg.char_indices() {
-        match ch {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '#' if !in_single && !in_double => {
-                let prev_ws = idx == 0
-                    || seg[..idx]
-                        .chars()
-                        .next_back()
-                        .is_some_and(char::is_whitespace);
-                if prev_ws {
-                    return &seg[..idx];
-                }
+    lower.split(['\n', ';', '|']).any(|segment| {
+        let mut tokens = segment
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\''))
+            .filter(|t| !t.is_empty())
+            .skip_while(|t| !matches!(base_name(t), "msiexec" | "msiexec.exe"))
+            .skip(1)
+            .take_while(|t| !t.starts_with('#') && !matches!(*t, "&" | "&&"));
+        tokens.any(|t| {
+            if let Some(unc) = t.strip_prefix("\\\\") {
+                let host = unc.split(['\\', '@']).next().unwrap_or("");
+                return looks_like_bare_host_or_url(host) && !is_private_unc_host(host);
             }
-            _ => {}
-        }
-    }
-    seg
+            ["http://", "https://", "ftp://"].iter().any(|s| t.contains(s))
+                || (t.contains('/') && looks_like_bare_host_or_url(t))
+        })
+    })
 }
 
 /// Returns true when the text contains shell command composition syntax (pipe, subshell, chain,
@@ -1229,7 +1226,7 @@ fn extract_document_snippets(text: &str) -> Vec<String> {
     }
 
     // HTML `<pre>` / `<code>` blocks and HTML-entity/tag-split lines (GitHub renders raw HTML).
-    if text.contains('<') || text.contains("&#") || text.contains("&amp;") {
+    if text.contains(['<', '&']) {
         extract_html_snippets(text, &mut snippets);
     }
 
@@ -1273,7 +1270,7 @@ fn extract_html_snippets(text: &str, snippets: &mut SnippetSet) {
 
     // Also probe standalone lines that contain HTML tags or character references outside `<pre>`.
     for line in text.lines() {
-        if !(line.contains('<') || line.contains("&#")) {
+        if !line.contains(['<', '&']) {
             continue;
         }
         let normalized = normalize_html_fragment(line);
@@ -1353,7 +1350,7 @@ fn decode_html_entities(s: &str) -> String {
     let mut i = 0usize;
     while i < n {
         if bytes[i] == b'&' {
-            let max_end = (i + 12).min(n);
+            let max_end = (i + 40).min(n); // Leading zeros are legal: `&#0000124;`
             if let Some(semi_rel) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
                 let entity = &s[i + 1..i + 1 + semi_rel];
                 let decoded = if let Some(hex) = entity
@@ -1373,6 +1370,33 @@ fn decode_html_entities(s: &str) -> String {
                         "quot" => Some('"'),
                         "apos" => Some('\''),
                         "nbsp" => Some(' '),
+                        "Tab" => Some('\t'),
+                        "NewLine" => Some('\n'),
+                        "vert" | "verbar" | "VerticalLine" => Some('|'),
+                        "period" => Some('.'),
+                        "colon" => Some(':'),
+                        "semi" => Some(';'),
+                        "comma" => Some(','),
+                        "sol" => Some('/'),
+                        "bsol" => Some('\\'),
+                        "lpar" => Some('('),
+                        "rpar" => Some(')'),
+                        "lsqb" | "lbrack" => Some('['),
+                        "rsqb" | "rbrack" => Some(']'),
+                        "lcub" | "lbrace" => Some('{'),
+                        "rcub" | "rbrace" => Some('}'),
+                        "dollar" => Some('$'),
+                        "equals" => Some('='),
+                        "plus" => Some('+'),
+                        "ast" | "midast" => Some('*'),
+                        "lowbar" | "UnderBar" => Some('_'),
+                        "grave" | "DiacriticalGrave" => Some('`'),
+                        "Hat" => Some('^'),
+                        "num" => Some('#'),
+                        "percnt" => Some('%'),
+                        "commat" => Some('@'),
+                        "quest" => Some('?'),
+                        "excl" => Some('!'),
                         _ => None,
                     }
                 };
@@ -1494,7 +1518,13 @@ fn line_looks_like_command(line: &str) -> bool {
         i += 1;
     }
 
+    // `/bin/bash -c ...` is probed as `bash -c ...`
     let l = probe.trim();
+    let first_end = l.find(char::is_whitespace).unwrap_or(l.len());
+    let l = match l[..first_end].rfind('/') {
+        Some(slash) if l.starts_with('/') => &l[slash + 1..],
+        _ => l,
+    };
     l.starts_with("iex ")
         || l.starts_with("iex(")
         || l.starts_with("irm ")
@@ -1516,6 +1546,8 @@ fn line_looks_like_command(line: &str) -> bool {
         || l.starts_with("echo ")
         || l.starts_with("sudo ")
         || l.starts_with("doas ")
+        || l.starts_with("nohup ")
+        || l.starts_with("node -e")
         || ((l.starts_with("bash ")
             || l.starts_with("sh ")
             || l.starts_with("zsh ")
