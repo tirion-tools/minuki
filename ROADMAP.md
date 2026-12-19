@@ -1,23 +1,21 @@
 # Roadmap
 
-## Phase 0 — `libminuki` Core + CLI + Red-Team Corpus
-- Initialize Rust workspace (`crates/libminuki`, `crates/minuki-cli`).
-- Implement Unicode/invisible stripper, PowerShell/POSIX/`cmd` lexers, static deobfuscation passes (including `-f` format strings, backticks, Base64/UTF-16LE, char joins, variable folding, `curl|sh`, LOLBins), and rule scorer.
-- Build synthetic red-team corpus (obfuscated infostealer/ClickFix patterns including the exact Issue #5 pattern) and benign developer false-positive corpus.
-- Add `cargo-fuzz` target + `< 1 ms` latency benchmark.
+## Shipped (`v0.1.0` – `v0.5.3`)
 
-## Phase 1 — GitHub Action Shield (Live on `tirion-tools/*`)
-- Package `minuki-cli` for GitHub Actions (`minuki github-check` reading `GITHUB_EVENT_PATH`).
-- Support comment deletion / GraphQL `minimizeComment(SPAM)`, org/repo user blocking, maintainer bypass, and IOC summary output.
-- Deploy `.github/workflows/minuki.yml` on `tirion-tools/graphein` and `tirion-tools/graphein-tests` immediately.
-- Test end-to-end against synthetic fixture webhook payloads (zero false positives on real historical comments from `graphein` issues/PRs).
+- **Pure-Rust core (`libminuki`):** `#![forbid(unsafe_code)]`, zero C/FFI, standard pure-Rust parsers (`pulldown-cmark`, `html5gum`, `url`, `psl`, `unicode-security`, `unicode-normalization`, `base64`), filename-tracked multi-step chains (`chain.rs`), static PowerShell/POSIX/`cmd`/macOS/LOLBin/WAF deobfuscation, and allowlist verification.
+- **CLI & GitHub Repo Shield Action (`minuki-cli`, `action.yml`):**
+  - Drop-in GitHub Action covering `issues`, `issue_comment`, `pull_request_target`, `pull_request_review`, `pull_request_review_comment`, `discussion`, and `discussion_comment`.
+  - Safe defaults (`minimize`, no auto-block), opt-in deletion and org/user blocking (`MINUKI_BLOCK_TOKEN`), maintainer bypass, and defanged IOC / Trust & Safety job summaries.
+  - Optional bounded Airbus CERT `minusone` AST pass (PowerShell + JavaScript, including `GzipStream`/`DeflateStream`) in the Action binary, with SHA-256 checksum verification and SLSA build provenance attestations.
+- **Continuous verification:** `proptest` invariants, Criterion benchmarks (`< 1 ms` p99 gate), nightly 256 KiB `cargo-fuzz`, daily upstream threat watch (`SigmaHQ`, `LOLBAS`, `LOOBins`, `GTFOBins`, `OWASP CRS 932`), and pre-release validation against 21,362 GH Archive comments plus sanitized MIT Atomic Red Team templates.
 
-## Phase 2 — Desktop Clipboard & ClickFix Guard (`minuki-desktop`)
-- Windows tray app (`WM_CLIPBOARDUPDATE` via `AddClipboardFormatListener`): `< 5 MB` RAM, 100% offline, auto-quarantine + calm plain-language alert on `Critical` payloads, signed MSI installer.
-- Linux daemon (`XFixes` X11 + Wayland data-control) + desktop notification / dialog.
-- Optional PowerShell (`PSReadLine`) and `bash`/`zsh` pre-exec hooks.
-- Test on Windows 11 2GB toaster VM and Linux (X11 + Wayland) with real clipboard copy/paste flows.
+## Planned
 
-## Phase 3 — Sub-Second GitHub App + Graphein Integration
-- Lightweight Rust webhook service (`minuki-app`) reacting in `< 1 s` across entire GitHub orgs with opt-in shared IOC feed.
-- Wire `libminuki` into Graphein's `mail-signals` crate to detect ClickFix / copy-paste-command lures in incoming emails.
+### Desktop Clipboard & Terminal Guard (`minuki-desktop`)
+- Event-driven Windows tray utility (`AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`): 100% offline, auto-quarantine + plain-language alert on `Critical` payloads, signed installer.
+- Linux clipboard daemon (Wayland data-control and X11 `XFixes`) with native desktop notifications.
+- Optional PowerShell (`PSReadLine`) and Bash/Zsh pre-exec hooks calling `minuki check --stdin`.
+
+### Sub-Second GitHub App & Ecosystem Integrations
+- Lightweight Rust webhook service (`minuki-app`) reacting in `< 1 s` across GitHub organizations.
+- Email client integration (including Graphein) to score ClickFix / copy-paste command lures in incoming messages.
