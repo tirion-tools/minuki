@@ -21,6 +21,7 @@ permissions:
 jobs:
   shield:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # Fast skip for obvious repo-owner/member comments before even spinning up steps
     # (minuki also enforces maintainer bypass internally as defense-in-depth).
     if: >-
