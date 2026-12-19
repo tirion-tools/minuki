@@ -497,6 +497,40 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         push_hit(&mut sig.download_hits, "bitsadmin");
     }
 
+    // CrashFix / NexShield: `finger.exe user@host` remote script staging over TCP/79
+    if (has_word(&lower, "finger") || has_word(&lower, "finger.exe")) && lower.contains('@') {
+        sig.has_download = true;
+        push_hit(&mut sig.download_hits, "finger.exe");
+    }
+
+    // DNS-TXT staging via `nslookup -q=txt` / `Resolve-DnsName -Type TXT`
+    if (has_word(&lower, "nslookup")
+        || has_word(&lower, "nslookup.exe")
+        || lower.contains("resolve-dnsname"))
+        && (lower.contains("=txt") || lower.contains(" txt"))
+    {
+        sig.has_download = true;
+        push_hit(&mut sig.download_hits, "DNS TXT lookup");
+    }
+
+    // WebDAV / SMB UNC remote payload access (`\\host.tld\share\...` or `net use \\host.tld\...`)
+    if urls.iter().any(|u| u.normalized.starts_with("smb://")) {
+        sig.has_download = true;
+        push_hit(&mut sig.download_hits, "WebDAV/UNC share");
+        if lower.contains(".exe")
+            || lower.contains(".bat")
+            || lower.contains(".cmd")
+            || lower.contains(".ps1")
+            || lower.contains(".vbs")
+            || lower.contains(".hta")
+            || lower.contains(".dll")
+            || lower.contains("net use")
+        {
+            sig.has_exec = true;
+            push_hit(&mut sig.exec_hits, "remote UNC execution");
+        }
+    }
+
     // --- Execution primitives ---
     let ps_execs = [
         ("iex", "iex"),
@@ -522,6 +556,44 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         if sig.has_download {
             sig.has_exec = true;
             push_hit(&mut sig.exec_hits, "PowerShell call operator &");
+        }
+    }
+
+    // PowerShell `iex`-free execution: `[ScriptBlock]::Create(...)`
+    if lower.contains("scriptblock]::create") || lower.contains("scriptblock::create") {
+        sig.has_exec = true;
+        push_hit(&mut sig.exec_hits, "[ScriptBlock]::Create");
+    }
+
+    // PowerShell wildcard / alias evasion (`&(gcm *i*e*x*)`, `&(Get-Command *voke-Ex*)`, `&(gal *i*e*x*)`, `sal x iex`)
+    if has_ps_dynamic_exec_evasion(&lower) {
+        sig.has_exec = true;
+        sig.has_evasion_flags = true;
+        push_hit(&mut sig.exec_hits, "PowerShell dynamic command lookup");
+    }
+
+    // macOS ClickFix / AMOS: `osascript -e 'do shell script ...'`
+    if has_word(&lower, "osascript")
+        && (lower.contains("do shell script") || lower.contains(" -e ") || sig.has_download)
+    {
+        sig.has_exec = true;
+        push_hit(&mut sig.exec_hits, "osascript");
+    }
+
+    // `conhost.exe --headless` silent stager wrapper
+    if (has_word(&lower, "conhost") || has_word(&lower, "conhost.exe"))
+        && lower.contains("--headless")
+    {
+        sig.has_evasion_flags = true;
+        if sig.has_download
+            || has_word(&lower, "cmd")
+            || has_word(&lower, "cmd.exe")
+            || has_word(&lower, "powershell")
+            || has_word(&lower, "pwsh")
+            || !urls.is_empty()
+        {
+            sig.has_exec = true;
+            push_hit(&mut sig.exec_hits, "conhost --headless");
         }
     }
 
@@ -570,6 +642,7 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         "-exec bypass",
         "-executionpolicy bypass",
         "-executionpolicy unrestricted",
+        "--headless",
     ] {
         if lower.contains(flag) {
             sig.has_evasion_flags = true;
@@ -579,7 +652,19 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         sig.has_evasion_flags = true;
     }
 
-    // --- R5: Defender / AMSI tampering ---
+    // FileFix whitespace-padding trick: 32+ spaces followed by `#` to scroll command off Explorer address bar
+    if has_filefix_comment_padding(text) && (sig.has_download || sig.has_exec) {
+        sig.has_evasion_flags = true;
+    }
+
+    // macOS Gatekeeper quarantine stripping paired with download/exec
+    if (lower.contains("com.apple.quarantine") || lower.contains("xattr -cr") || lower.contains("xattr -c "))
+        && (sig.has_download || sig.has_exec)
+    {
+        sig.has_evasion_flags = true;
+    }
+
+    // --- R5: Defender / AMSI / Gatekeeper tampering ---
     for (pat, label) in [
         ("add-mppreference", "Add-MpPreference"),
         ("set-mppreference", "Set-MpPreference"),
@@ -589,6 +674,7 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         ("sc config windefend", "disable Windows Defender"),
         ("net stop windefend", "stop Windows Defender"),
         ("disablerealtimemonitoring", "DisableRealtimeMonitoring"),
+        ("spctl --master-disable", "disable macOS Gatekeeper"),
     ] {
         if lower.contains(pat) {
             sig.has_defender_tamper = true;
@@ -683,6 +769,7 @@ fn detect_pipe_to_interpreter(lower: &str) -> Option<&'static str> {
             "cmd" | "cmd.exe" => Some("cmd"),
             "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => Some("powershell"),
             "iex" | "invoke-expression" => Some("iex"),
+            "osascript" => Some("osascript"),
             _ => None,
         };
         if matched.is_some() {
@@ -706,7 +793,11 @@ fn has_shell_eval_or_subshell(lower: &str) -> bool {
 }
 
 fn has_chained_file_exec(lower: &str) -> bool {
-    if lower.contains("chmod +x") || lower.contains("chmod 755") || lower.contains("chmod 777") {
+    if lower.contains("chmod +x")
+        || lower.contains("chmod 755")
+        || lower.contains("chmod 777")
+        || lower.contains("com.apple.quarantine")
+    {
         return true;
     }
     for sep in ["&&", ";", "&"] {
@@ -732,7 +823,7 @@ fn has_chained_file_exec(lower: &str) -> bool {
     false
 }
 
-/// Detect ClickFix / Run-box social engineering lure framing (`R4`).
+/// Detect ClickFix / FileFix / Run-box social engineering lure framing (`R4`).
 fn detect_clickfix_lure(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
 
@@ -748,8 +839,22 @@ fn detect_clickfix_lure(text: &str) -> Option<String> {
         || lower.contains("windows+x")
         || lower.contains("windows + x");
 
+    let has_filefix = (lower.contains("file explorer")
+        || lower.contains("windows explorer")
+        || lower.contains("address bar")
+        || lower.contains("location bar"))
+        && (lower.contains("ctrl+l")
+            || lower.contains("ctrl + l")
+            || lower.contains("alt+d")
+            || lower.contains("alt + d")
+            || lower.contains("paste")
+            || lower.contains("ctrl+v")
+            || lower.contains("ctrl + v"));
+
     let has_paste_enter = (lower.contains("ctrl+v")
         || lower.contains("ctrl + v")
+        || lower.contains("cmd+v")
+        || lower.contains("cmd + v")
         || lower.contains("paste"))
         && (lower.contains("enter") || lower.contains("return") || lower.contains("run"));
 
@@ -778,12 +883,48 @@ fn detect_clickfix_lure(text: &str) -> Option<String> {
                 .to_string(),
         );
     }
+    if has_filefix && (has_paste_enter || has_lure_pretext) {
+        return Some(
+            "Detected File Explorer address-bar copy-paste instructions (FileFix pattern)."
+                .to_string(),
+        );
+    }
     if has_imperative_shell && has_paste_enter && has_lure_pretext {
         return Some(
             "Detected imperative shell copy-paste instructions with lure framing.".to_string(),
         );
     }
     None
+}
+
+fn has_ps_dynamic_exec_evasion(lower: &str) -> bool {
+    let wildcard_lookup = (lower.contains("gcm ")
+        || lower.contains("get-command ")
+        || lower.contains("gal ")
+        || lower.contains("get-alias "))
+        && (lower.contains("*i*e*x")
+            || lower.contains("*voke-ex")
+            || lower.contains("*nvoke-e")
+            || lower.contains("*e*x*p*"));
+    let alias_remap = (has_word(lower, "sal") || lower.contains("set-alias"))
+        && (has_word(lower, "iex") || lower.contains("invoke-expression"));
+    wildcard_lookup || alias_remap
+}
+
+fn has_filefix_comment_padding(text: &str) -> bool {
+    for line in text.lines() {
+        let mut run = 0usize;
+        for ch in line.chars() {
+            if ch == ' ' || ch == '\t' {
+                run += 1;
+            } else if ch == '#' && run >= 24 {
+                return true;
+            } else {
+                run = 0;
+            }
+        }
+    }
+    false
 }
 
 /// Extract fenced code blocks, inline code spans, and command-looking lines from Markdown/prose.
@@ -991,6 +1132,10 @@ fn line_looks_like_command(line: &str) -> bool {
         || l.starts_with("certutil ")
         || l.starts_with("bitsadmin ")
         || l.starts_with("regsvr32 ")
+        || l.starts_with("finger ")
+        || l.starts_with("nslookup ")
+        || l.starts_with("conhost")
+        || l.starts_with("osascript ")
         || l.starts_with("cmd ")
         || l.starts_with("echo ")
         || l.contains("iex (")
@@ -998,6 +1143,9 @@ fn line_looks_like_command(line: &str) -> bool {
         || l.contains("invoke-expression")
         || l.contains("invoke-restmethod")
         || l.contains("invoke-webrequest")
+        || l.contains("scriptblock]::create")
+        || l.contains("resolve-dnsname")
+        || l.contains("com.apple.quarantine")
         || l.contains("frombase64string")
         || l.contains("downloadstring")
         || l.contains("downloadfile")
