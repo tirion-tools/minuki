@@ -1,0 +1,32 @@
+name: Fuzz (Nightly)
+
+on:
+  schedule:
+    # Run daily at 06:30 UTC (time-boxed 2-minute libFuzzer smoke pass)
+    - cron: "30 6 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Fuzz duration in seconds"
+        required: false
+        default: "120"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: nightly
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+      - name: Run inspect_any fuzz target
+        env:
+          FUZZ_SECS: ${{ inputs.seconds || '120' }}
+        run: |
+          cargo +nightly fuzz run inspect_any -- -max_total_time="${FUZZ_SECS}" -max_len=8192
