@@ -42,20 +42,11 @@ pub(crate) fn normalize_unicode(input: &str, max_bytes: usize) -> NormalizedInpu
             has_fullwidth = true;
             continue;
         }
-        // Mathematical alphanumeric / compatibility ASCII spoofing (e.g., `𝐜𝐮𝐫𝐥`, `ʰᵗᵗᵖ`):
-        // fold via NFKC only when a non-ASCII char decomposes cleanly to printable ASCII.
-        if !ch.is_ascii() {
-            let nfkc: String = ch.nfkc().collect();
-            if !nfkc.is_empty()
-                && nfkc.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
-            {
-                cleaned.push_str(&nfkc);
-                has_fullwidth = true;
-                continue;
-            }
-        }
         cleaned.push(ch);
     }
+
+    let (cleaned, has_styled) = fold_styled_tokens(&cleaned);
+    has_fullwidth |= has_styled;
 
     if has_bidi {
         signals.push(ObfuscationKind::BidiOverride);
@@ -114,6 +105,64 @@ fn is_invisible_char(ch: char) -> bool {
             | '\u{180E}'
             | '\u{2061}'..='\u{2064}'
     )
+}
+
+/// Folds styled letters (`𝐜𝐮𝐫𝐥`, `ʰᵗᵗᵖ`) to ASCII, but only in tokens where they disguise a command
+/// or a host. Everyday symbols (`…`, `™`, `²`, `№`) and styled prose are left alone: they are not
+/// obfuscation, and treating them as such turns an official installer into a Critical finding.
+fn fold_styled_tokens(input: &str) -> (String, bool) {
+    if input.is_ascii() {
+        return (input.to_string(), false);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut detected = false;
+    let mut rest = input;
+    while let Some(first) = rest.chars().next() {
+        let in_token = is_token_char(first);
+        let end = rest
+            .find(|c: char| is_token_char(c) != in_token)
+            .unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(end);
+        rest = tail;
+
+        if in_token && !token.is_ascii() {
+            let folded: String = token.chars().map(|c| styled_letter(c).unwrap_or(c)).collect();
+            if folded != token && (is_spoofed_keyword(&folded) || has_inner_dot(&folded)) {
+                detected = true;
+                out.push_str(&folded);
+                continue;
+            }
+        }
+        out.push_str(token);
+    }
+    (out, detected)
+}
+
+/// The single ASCII letter or digit that `ch` is a styled form of. Excludes `ª` and `º`, which are
+/// ordinary letters in Spanish, Portuguese and Italian, and superscript digits.
+fn styled_letter(ch: char) -> Option<char> {
+    if ch.is_ascii() || matches!(ch, 'ª' | 'º' | '¹' | '²' | '³' | '\u{2070}'..='\u{2089}') {
+        return None;
+    }
+    let mut folded = ch.nfkc();
+    let first = folded.next()?;
+    (folded.next().is_none() && first.is_ascii_alphanumeric()).then_some(first)
+}
+
+fn is_spoofed_keyword(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    SPOOFED_KEYWORDS.contains(&lower.strip_suffix(".exe").unwrap_or(&lower))
+}
+
+/// True for `drop.example`, false for a sentence ending in a full stop.
+fn has_inner_dot(token: &str) -> bool {
+    token
+        .trim_matches('.')
+        .split_once('.')
+        .is_some_and(|(a, b)| {
+            a.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && b.starts_with(|c: char| c.is_ascii_alphanumeric())
+        })
 }
 
 /// Maps a single non-ASCII Unicode confusable character to its ASCII Latin lookalike using
