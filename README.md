@@ -114,7 +114,7 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 ## Security & Trust
 
 - **Static analysis only.** Never executes inspected commands and never fetches URLs found in comments.
-- **Pure-Rust core.** `libminuki` compiles with `#![forbid(unsafe_code)]`, zero C/FFI dependencies, and zero network calls (~48 µs p99 across the 151-case corpus).
+- **Pure-Rust core.** `libminuki` compiles with `#![forbid(unsafe_code)]`, zero C/FFI dependencies, and zero network calls (~84 µs p99 across the 151-case corpus).
 - **Verified release binaries.** The Action downloads `minuki-action-linux-x86_64`, verifies its SHA-256 checksum before running, and every release publishes SLSA build provenance attestations.
 - **Zero telemetry.** No analytics, phone-home calls, or external services beyond GitHub's own moderation APIs when moderating.
 - **Tested against real GitHub traffic.** Every release runs a pre-release validation gate across 21,362 real public GitHub comments from GH Archive (`0` false positives), a synthetic obfuscation matrix, sanitized MIT Atomic Red Team templates, and nightly `cargo-fuzz` passes up to 256 KiB.
