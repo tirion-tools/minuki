@@ -230,12 +230,19 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             };
 
+            let api_base_overridden = api_base.is_some();
             let resolved_api_base = api_base
                 .or_else(|| non_empty_env("GITHUB_API_URL"))
                 .unwrap_or_else(|| "https://api.github.com".to_string());
 
             let resolved_graphql_url = graphql_url
-                .or_else(|| non_empty_env("GITHUB_GRAPHQL_URL"))
+                .or_else(|| {
+                    if api_base_overridden {
+                        None
+                    } else {
+                        non_empty_env("GITHUB_GRAPHQL_URL")
+                    }
+                })
                 .unwrap_or_else(|| format!("{}/graphql", resolved_api_base.trim_end_matches('/')));
 
             let opts = GithubCheckOptions {

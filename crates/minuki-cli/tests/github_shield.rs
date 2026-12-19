@@ -134,8 +134,15 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn minuki_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_minuki"))
+fn minuki_cmd() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_minuki"));
+    cmd.env_remove("GITHUB_API_URL")
+        .env_remove("GITHUB_GRAPHQL_URL")
+        .env_remove("GITHUB_OUTPUT")
+        .env_remove("GITHUB_STEP_SUMMARY")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("MINUKI_BLOCK_TOKEN");
+    cmd
 }
 
 #[test]
@@ -152,7 +159,7 @@ fn issue7_clickfix_bot_deletes_comment_and_blocks_user_in_org() {
     let _ = std::fs::remove_file(&summary_file);
     let _ = std::fs::remove_file(&output_file);
 
-    let out = Command::new(minuki_bin())
+    let out = minuki_cmd()
         .args([
             "github-check",
             "--event-name",
@@ -207,7 +214,7 @@ fn issue7_clickfix_bot_deletes_comment_and_blocks_user_in_org() {
 fn rapid_unobfuscated_bot_escalates_high_to_critical_and_blocks() {
     let server = MockGitHubServer::start(204);
 
-    let out = Command::new(minuki_bin())
+    let out = minuki_cmd()
         .args([
             "github-check",
             "--event-name",
@@ -243,7 +250,7 @@ fn rapid_unobfuscated_bot_escalates_high_to_critical_and_blocks() {
 fn slow_untrusted_high_minimizes_as_spam_without_blocking() {
     let server = MockGitHubServer::start(204);
 
-    let out = Command::new(minuki_bin())
+    let out = minuki_cmd()
         .args([
             "github-check",
             "--event-name",
@@ -279,7 +286,7 @@ fn slow_untrusted_high_minimizes_as_spam_without_blocking() {
 fn maintainer_quoting_payload_is_never_deleted_or_blocked() {
     let server = MockGitHubServer::start(204);
 
-    let out = Command::new(minuki_bin())
+    let out = minuki_cmd()
         .args([
             "github-check",
             "--event-name",
@@ -308,7 +315,7 @@ fn maintainer_quoting_payload_is_never_deleted_or_blocked() {
 fn benign_rustup_comment_takes_no_action() {
     let server = MockGitHubServer::start(204);
 
-    let out = Command::new(minuki_bin())
+    let out = minuki_cmd()
         .args([
             "github-check",
             "--event-name",
@@ -335,7 +342,7 @@ fn benign_rustup_comment_takes_no_action() {
 fn malicious_issue_opened_closes_locks_and_blocks_user() {
     let server = MockGitHubServer::start(204);
 
-    let out = Command::new(minuki_bin())
+    let out = minuki_cmd()
         .args([
             "github-check",
             "--event-name",
@@ -374,7 +381,7 @@ fn malicious_issue_opened_closes_locks_and_blocks_user() {
 fn block_403_still_succeeds_comment_deletion_and_warns_clearly() {
     let server = MockGitHubServer::start(403);
 
-    let out = Command::new(minuki_bin())
+    let out = minuki_cmd()
         .args([
             "github-check",
             "--event-name",
@@ -423,7 +430,7 @@ fn high_severity_untrusted_spam_issue_closes_and_locks_without_blocking() {
     });
     std::fs::write(&event_file, serde_json::to_string(&payload).unwrap()).unwrap();
 
-    let out = Command::new(minuki_bin())
+    let out = minuki_cmd()
         .args([
             "github-check",
             "--event-name",
@@ -487,7 +494,7 @@ fn malicious_discussion_created_closes_locks_and_blocks_user() {
     });
     std::fs::write(&event_file, serde_json::to_string(&payload).unwrap()).unwrap();
 
-    let out = Command::new(minuki_bin())
+    let out = minuki_cmd()
         .args([
             "github-check",
             "--event-name",
