@@ -30,3 +30,8 @@ unicode-security = "0.1"
 unicode-normalization = "0.1"
 proptest = "1"
 criterion = { version = "0.8", default-features = false }
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
+tree-sitter-powershell = "0.26"
+tree-sitter-javascript = "0.25"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
