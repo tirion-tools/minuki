@@ -22,6 +22,10 @@ inputs:
     description: "Evaluate and report planned actions without calling GitHub moderation APIs"
     required: false
     default: "false"
+  deep-deobfuscate:
+    description: "Run optional Airbus CERT minusone AST deobfuscation pass (PowerShell + JavaScript) on suspicious snippets"
+    required: false
+    default: "true"
   release-repo:
     description: "Repository hosting prebuilt minuki release binaries"
     required: false
@@ -53,7 +57,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/minuki-bin
-        key: minuki-linux-x86_64-${{ inputs.version }}-${{ hashFiles(format('{0}/Cargo.lock', github.action_path)) }}
+        key: minuki-action-linux-x86_64-${{ inputs.version }}-${{ hashFiles(format('{0}/Cargo.lock', github.action_path)) }}
 
     - name: Install or build minuki binary
       if: steps.cache-bin.outputs.cache-hit != 'true'
@@ -74,13 +78,14 @@ runs:
         else
           BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${VERSION}"
         fi
-        DL_URL="${BASE_URL}/minuki-linux-x86_64"
+        ASSET_NAME="minuki-action-linux-x86_64"
+        DL_URL="${BASE_URL}/${ASSET_NAME}"
         SHA_URL="${DL_URL}.sha256"
 
-        if curl -fsSL --retry 2 --max-time 10 -o "${STAGE_DIR}/minuki-linux-x86_64" "$DL_URL" 2>/dev/null \
-          && curl -fsSL --retry 2 --max-time 10 -o "${STAGE_DIR}/minuki-linux-x86_64.sha256" "$SHA_URL" 2>/dev/null; then
-          if (cd "$STAGE_DIR" && sha256sum -c minuki-linux-x86_64.sha256); then
-            mv "${STAGE_DIR}/minuki-linux-x86_64" "$BIN_PATH"
+        if curl -fsSL --retry 2 --max-time 10 -o "${STAGE_DIR}/${ASSET_NAME}" "$DL_URL" 2>/dev/null \
+          && curl -fsSL --retry 2 --max-time 10 -o "${STAGE_DIR}/${ASSET_NAME}.sha256" "$SHA_URL" 2>/dev/null; then
+          if (cd "$STAGE_DIR" && sha256sum -c "${ASSET_NAME}.sha256"); then
+            mv "${STAGE_DIR}/${ASSET_NAME}" "$BIN_PATH"
             chmod +x "$BIN_PATH"
             rm -rf "$STAGE_DIR"
             echo "Downloaded and SHA-256 verified prebuilt minuki from ${DL_URL}"
@@ -91,7 +96,7 @@ runs:
           fi
         else
           rm -rf "$STAGE_DIR"
-          echo "Prebuilt binary/checksum not available at ${DL_URL}; building from source..."
+          echo "Prebuilt binary/checksum not available at ${DL_URL}; building pure-Rust fallback from source..."
           cargo build --release --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" -p minuki-cli
           cp "${GITHUB_ACTION_PATH}/target/release/minuki" "$BIN_PATH"
           chmod +x "$BIN_PATH"
@@ -106,6 +111,7 @@ runs:
         CRITICAL_ACTION: ${{ inputs.critical-action }}
         BLOCK_USER: ${{ inputs.block-user }}
         DRY_RUN: ${{ inputs.dry-run }}
+        DEEP_DEOBFUSCATE: ${{ inputs.deep-deobfuscate }}
       run: |
         set -euo pipefail
         ARGS=(github-check --critical-action "$CRITICAL_ACTION")
@@ -116,5 +122,8 @@ runs:
         fi
         if [ "$DRY_RUN" = "true" ]; then
           ARGS+=(--dry-run)
+        fi
+        if [ "$DEEP_DEOBFUSCATE" != "true" ]; then
+          ARGS+=(--no-deep)
         fi
         "${RUNNER_TEMP}/minuki-bin/minuki" "${ARGS[@]}"

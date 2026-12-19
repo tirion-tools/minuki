@@ -39,3 +39,10 @@ pub fn inspect_document(input: &str) -> Report {
 pub fn inspect_with_config(input: &str, config: &InspectConfig) -> Report {
     rules::run_inspection(input, config)
 }
+
+/// Extract Markdown/HTML code blocks, inline code spans, and command-looking lines from a
+/// document using the same GFM + WHATWG HTML5 extractor used by [`inspect_document`].
+pub fn extract_document_snippets(input: &str) -> Vec<String> {
+    let (bounded, _) = unicode::truncate_utf8(input, DOCUMENT_MAX_INPUT_BYTES);
+    document::extract_document_snippets(bounded)
+}

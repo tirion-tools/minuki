@@ -10,6 +10,13 @@ description = "CLI for static command deobfuscation and ClickFix detection"
 name = "minuki"
 path = "src/main.rs"
 
+[features]
+default = []
+# Optional AST-level PowerShell + JavaScript deobfuscation via Airbus CERT `minusone`.
+# Intended for the ephemeral GitHub Actions shield binary (`minuki-action-linux-x86_64`).
+# Requires Rust nightly due to `minusone`'s `#![feature(macro_metavar_expr)]`.
+minusone = ["dep:minusone"]
+
 [dependencies]
 libminuki = { workspace = true, features = ["serde"] }
 clap = { workspace = true }
@@ -17,3 +24,4 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 ureq = { workspace = true }
 rustls = { workspace = true }
+minusone = { git = "https://github.com/airbus-cert/minusone.git", rev = "48d85ed29a293359c5a990569de70561dd2c312c", optional = true }

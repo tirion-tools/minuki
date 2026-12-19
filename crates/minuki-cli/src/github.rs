@@ -29,6 +29,7 @@ pub struct GithubCheckOptions {
     pub block_user: bool,
     pub block_contributors: bool,
     pub dry_run: bool,
+    pub deep_deobfuscate: bool,
     pub step_summary_path: Option<PathBuf>,
     pub github_output_path: Option<PathBuf>,
 }
@@ -140,7 +141,12 @@ pub fn run_github_check(opts: &GithubCheckOptions) -> Result<GithubCheckOutcome,
         });
     };
 
-    let report = inspect_document(&event.body);
+    let base_report = inspect_document(&event.body);
+    let report = if opts.deep_deobfuscate {
+        crate::minusone_pass::enhance_report(&event.body, base_report, true)
+    } else {
+        base_report
+    };
     let plan = evaluate_moderation_plan(&event, &report, opts);
     let execution = execute_moderation_plan(&event, &plan, opts);
 

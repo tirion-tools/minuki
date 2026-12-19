@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod github;
+mod minusone_pass;
 
 use std::env;
 use std::io::{self, Read};
@@ -50,6 +51,10 @@ enum Commands {
         /// Minimum severity that causes exit code 2
         #[arg(long, value_enum, default_value_t = CliSeverity::High)]
         fail_on: CliSeverity,
+
+        /// Skip optional minusone AST deobfuscation pass (when compiled with --features minusone)
+        #[arg(long)]
+        no_deep: bool,
     },
 
     /// Inspect a GitHub Actions webhook event and auto-moderate malware replies
@@ -105,6 +110,10 @@ enum Commands {
         /// Exit with code 2 when High or Critical finding is detected
         #[arg(long)]
         fail_on_detect: bool,
+
+        /// Skip optional minusone AST deobfuscation pass (when compiled with --features minusone)
+        #[arg(long)]
+        no_deep: bool,
     },
 
     /// Benchmark static inspection latency across built-in sample payloads
@@ -166,6 +175,7 @@ fn main() -> ExitCode {
             json,
             quiet,
             fail_on,
+            no_deep,
         } => {
             let text = if stdin {
                 let mut buf = String::new();
@@ -181,10 +191,15 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             };
 
-            let report = if document {
+            let base = if document {
                 inspect_document(&text)
             } else {
                 inspect(&text)
+            };
+            let report = if no_deep {
+                base
+            } else {
+                minusone_pass::enhance_report(&text, base, document)
             };
 
             if !quiet {
@@ -223,6 +238,7 @@ fn main() -> ExitCode {
             dry_run,
             json,
             fail_on_detect,
+            no_deep,
         } => {
             let resolved_event_name = event_name
                 .or_else(|| non_empty_env("GITHUB_EVENT_NAME"))
@@ -261,6 +277,7 @@ fn main() -> ExitCode {
                 block_user: block_user && !no_block,
                 block_contributors,
                 dry_run,
+                deep_deobfuscate: !no_deep,
                 step_summary_path: non_empty_env("GITHUB_STEP_SUMMARY").map(PathBuf::from),
                 github_output_path: non_empty_env("GITHUB_OUTPUT").map(PathBuf::from),
             };
