@@ -78,11 +78,15 @@ enum Commands {
         #[arg(long)]
         graphql_url: Option<String>,
 
-        /// Action on Critical comments from non-maintainers: delete or minimize
-        #[arg(long, value_enum, default_value_t = CliCriticalAction::Delete)]
+        /// Action on Critical comments from non-maintainers: minimize (default) or delete
+        #[arg(long, value_enum, default_value_t = CliCriticalAction::Minimize)]
         critical_action: CliCriticalAction,
 
-        /// Disable automatic org/user blocking on Critical findings
+        /// Opt in to automatic org/user blocking on Critical findings (off by default)
+        #[arg(long)]
+        block_user: bool,
+
+        /// Explicitly disable automatic org/user blocking on Critical findings (default behavior)
         #[arg(long)]
         no_block: bool,
 
@@ -213,6 +217,7 @@ fn main() -> ExitCode {
             api_base,
             graphql_url,
             critical_action,
+            block_user,
             no_block,
             block_contributors,
             dry_run,
@@ -253,7 +258,7 @@ fn main() -> ExitCode {
                 api_base: resolved_api_base,
                 graphql_url: resolved_graphql_url,
                 critical_action: critical_action.into(),
-                block_user: !no_block,
+                block_user: block_user && !no_block,
                 block_contributors,
                 dry_run,
                 step_summary_path: non_empty_env("GITHUB_STEP_SUMMARY").map(PathBuf::from),
