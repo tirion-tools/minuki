@@ -2,6 +2,12 @@
 
 All notable changes to Minuki are documented here.
 
+## v0.5.4 — 2026-12-19
+
+- Added a zero-allocation, single-pass fast prefilter (`libminuki::may_contain_command_lure`) and wired it as a document-mode fast-exit in `inspect_document` so ordinary prose and plain-URL comments/emails skip Markdown/HTML parsing and deobfuscation with zero drift from `libminuki`'s ruleset.
+- Fixed `is_short_exec_line` in `document.rs` to strip shell/PowerShell escape splits (`""`, `''`, backticks, `^`, `\`, `$@`/`$*`/`$9`) so obfuscated plain-text two-step attacks (`b""ash a`, `b\ash a`) are tracked by `CrossBlockTracker`.
+- Extended `line_looks_like_command` to extract plain-text PowerShell `&("i"+"ex")` lines and `v0.5.3` WAF forms (`{curl,...}`, `/???/c?rl`, `aria2c`, `openssl s_client`, `nc`/`ncat`/`socat`, `/dev/tcp/`, `<<<`, `| xxd`) alongside earlier snippets, and eliminated per-line `Vec<char>`/`String` heap allocations on clean prose lines.
+
 ## v0.5.3 — 2026-12-19
 
 - Closed 21 classic WAF / OWASP CRS 932 command-injection bypass expressions: POSIX `$IFS` / `${IFS}` separators, empty-variable (`$@`, `$*`, `$9`, `${x}`) and empty-command-substitution (`$()`, `` `` ``) token splits, mid-word backslash-newline continuations, Bash brace expansion (`{curl,-s,...}|{bash,}`), `xxd -r -p | sh` hex pipelines, here-string execution (`sh<<<$(curl ...)`), globbed binary paths (`/???/c?rl | /???/b?sh`), PowerShell `Get-Command` `?` wildcards, and non-local reverse-shell / interpreter one-liners (`php`/`perl`/`ruby` eval-fetch, `/dev/tcp`, `openssl s_client | sh`, `nc`/`ncat`/`socat | sh`, `aria2c`/`axel`/`lwp-download`).

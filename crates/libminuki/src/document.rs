@@ -3,6 +3,7 @@
 //!
 //! All passes run in linear time and `#![forbid(unsafe_code)]`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use html5gum::{Token, Tokenizer};
@@ -224,7 +225,8 @@ fn is_short_exec_line(line: &str) -> bool {
     if rest_count > 3 {
         return false;
     }
-    let low = first.to_ascii_lowercase();
+    let stripped = strip_line_escapes(first);
+    let low = stripped.as_ref();
     if rest_count == 0 {
         return low.starts_with("./")
             || low.starts_with(".\\")
@@ -236,7 +238,7 @@ fn is_short_exec_line(line: &str) -> bool {
             || low.ends_with(".vbs")
             || low.ends_with(".msi");
     }
-    let head = low.rsplit(['/', '\\']).next().unwrap_or(&low);
+    let head = low.rsplit(['/', '\\']).next().unwrap_or(low);
     let head = head.strip_suffix(".exe").unwrap_or(head);
     matches!(
         head,
@@ -339,31 +341,57 @@ fn strip_markdown_line_prefix(mut line: &str) -> &str {
     line.trim()
 }
 
+/// Strips shell/PowerShell intra-word escape splits (`` ` ``, `^`, `""`, `''`, `\alpha`,
+/// `$@`, `$*`, `$9`) and lowercases ASCII without allocating when the line is already clean
+/// lowercase ASCII (the 99% prose fast path).
+fn strip_line_escapes(line: &str) -> Cow<'_, str> {
+    let bytes = line.as_bytes();
+    let needs_work = bytes.iter().any(|&b| {
+        b.is_ascii_uppercase() || matches!(b, b'`' | b'^' | b'"' | b'\'' | b'\\' | b'$')
+    });
+    if !needs_work {
+        return Cow::Borrowed(line);
+    }
+
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b == b'`' || b == b'^' {
+                i += 1;
+                continue;
+            }
+            if i + 1 < len
+                && ((b == b'"' && bytes[i + 1] == b'"') || (b == b'\'' && bytes[i + 1] == b'\''))
+            {
+                i += 2;
+                continue;
+            }
+            if b == b'\\' && i + 1 < len && bytes[i + 1].is_ascii_alphabetic() {
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < len && matches!(bytes[i + 1], b'@' | b'*' | b'0'..=b'9') {
+                i += 2;
+                continue;
+            }
+            out.push(b.to_ascii_lowercase() as char);
+            i += 1;
+        } else {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Lightweight probe used only to decide whether a non-fenced Markdown line should be handed
 /// to the full `run_command_inspection` pipeline.
 fn line_looks_like_command(line: &str) -> bool {
-    let mut probe = String::with_capacity(line.len());
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '`' || ch == '^' {
-            i += 1;
-            continue;
-        }
-        if i + 1 < chars.len()
-            && ((ch == '"' && chars[i + 1] == '"') || (ch == '\'' && chars[i + 1] == '\''))
-        {
-            i += 2;
-            continue;
-        }
-        if ch == '\\' && i + 1 < chars.len() && chars[i + 1].is_ascii_alphabetic() {
-            i += 1;
-            continue;
-        }
-        probe.push(ch.to_ascii_lowercase());
-        i += 1;
-    }
+    let probe = strip_line_escapes(line);
 
     // `/bin/bash -c ...` is probed as `bash -c ...`
     let l = probe.trim();
@@ -374,12 +402,20 @@ fn line_looks_like_command(line: &str) -> bool {
     };
     l.starts_with("iex ")
         || l.starts_with("iex(")
+        || l.starts_with("&(")
+        || l.starts_with("& (")
+        || l.starts_with("{curl,")
+        || l.starts_with("{wget,")
         || l.starts_with("irm ")
         || l.starts_with("iwr ")
         || l.starts_with("powershell")
         || l.starts_with("pwsh")
         || l.starts_with("curl ")
+        || l.starts_with("curl$")
         || l.starts_with("wget ")
+        || l.starts_with("aria2c ")
+        || l.starts_with("axel ")
+        || l.starts_with("lwp-download ")
         || l.starts_with("mshta ")
         || l.starts_with("msiexec")
         || l.starts_with("certutil ")
@@ -389,12 +425,18 @@ fn line_looks_like_command(line: &str) -> bool {
         || l.starts_with("nslookup ")
         || l.starts_with("conhost")
         || l.starts_with("osascript ")
+        || l.starts_with("openssl s_client")
+        || l.starts_with("nc ")
+        || l.starts_with("ncat ")
+        || l.starts_with("socat ")
         || l.starts_with("cmd ")
         || l.starts_with("echo ")
         || l.starts_with("sudo ")
         || l.starts_with("doas ")
         || l.starts_with("nohup ")
         || l.starts_with("node -e")
+        || l.starts_with("c?rl ")
+        || l.starts_with("c??l ")
         || ((l.starts_with("bash ")
             || l.starts_with("sh ")
             || l.starts_with("zsh ")
@@ -408,6 +450,9 @@ fn line_looks_like_command(line: &str) -> bool {
                 || l.contains("http")))
         || l.contains("iex (")
         || l.contains("iex(")
+        || l.contains("&(\"")
+        || l.contains("&('")
+        || l.contains("& (get-command")
         || l.contains("invoke-expression")
         || l.contains("invoke-restmethod")
         || l.contains("invoke-webrequest")
@@ -421,6 +466,9 @@ fn line_looks_like_command(line: &str) -> bool {
         || l.contains("mshta ")
         || l.contains("msiexec ")
         || l.contains("certutil ")
+        || l.contains("/dev/tcp/")
+        || l.contains("<<<")
+        || l.contains("| xxd")
         || l.contains("| sh")
         || l.contains("| bash")
         || l.contains("| zsh")

@@ -22,6 +22,24 @@ const MAX_SNIPPETS: usize = 50_000;
 /// Primary entry point used by `libminuki::inspect` and `inspect_with_config`.
 pub(crate) fn run_inspection(input: &str, raw_cfg: &InspectConfig) -> Report {
     let cfg = raw_cfg.clamped();
+    if cfg.document_mode
+        && input.len() <= cfg.max_input_bytes
+        && !crate::prefilter::may_contain_command_lure(input)
+    {
+        return Report {
+            severity: Severity::Info,
+            summary: "No suspicious download-and-execute patterns detected.".to_string(),
+            original: input.to_string(),
+            deobfuscated: input.to_string(),
+            decoded_payloads: Vec::new(),
+            extracted_urls: Vec::new(),
+            obfuscations: Vec::new(),
+            findings: Vec::new(),
+            rounds: 0,
+            truncated: false,
+        };
+    }
+
     let norm = normalize_unicode(input, cfg.max_input_bytes);
 
     let mut report = if cfg.document_mode {
