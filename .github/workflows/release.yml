@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-linux:
@@ -48,6 +50,12 @@ jobs:
         run: |
           cp target/release/minuki minuki-action-linux-x86_64
           sha256sum minuki-action-linux-x86_64 > minuki-action-linux-x86_64.sha256
+      - name: Attest build provenance for release binaries
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            minuki-linux-x86_64
+            minuki-action-linux-x86_64
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:

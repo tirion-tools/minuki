@@ -143,6 +143,26 @@ fn run_document_inspection(
         });
     }
 
+    // Document-level Unicode obfuscation (homoglyphs, bidi overrides, zero-width chars,
+    // fullwidth ASCII) paired with an untrusted High finding upgrades to Critical, matching
+    // command mode while keeping allowlisted official installers quiet.
+    if !unicode_signals.is_empty() && worst_severity == Severity::High {
+        worst_severity = Severity::Critical;
+        if let Some(f) = all_findings
+            .iter_mut()
+            .find(|f| f.severity == Severity::High && f.rule == RuleId::R3)
+        {
+            f.rule = RuleId::R1;
+            f.severity = Severity::Critical;
+            let hosts = format_defanged_hosts(&all_urls);
+            f.summary = if hosts.is_empty() {
+                "Obfuscated command downloads and executes remote code.".to_string()
+            } else {
+                format!("Obfuscated command downloads and executes remote code from {hosts}.")
+            };
+        }
+    }
+
     // If R4 lure was found in surrounding prose and no snippet produced a finding yet, surface R4
     if let Some(lure_detail) = &r4_lure {
         if !all_findings.iter().any(|f| f.rule == RuleId::R4) {
