@@ -282,7 +282,7 @@ fn extract_unc_targets(
     }
 }
 
-fn is_private_unc_host(host: &str) -> bool {
+pub(crate) fn is_private_unc_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".lan") || lower.ends_with(".internal") {
         return true;
@@ -293,7 +293,7 @@ fn is_private_unc_host(host: &str) -> bool {
     false
 }
 
-fn looks_like_bare_host_or_url(cand: &str) -> bool {
+pub(crate) fn looks_like_bare_host_or_url(cand: &str) -> bool {
     if cand.len() < 4 || cand.len() > 255 {
         return false;
     }

@@ -262,5 +262,53 @@
     "description": "Official Chocolatey PowerShell installer with Process-scope ExecutionPolicy Bypass",
     "mode": "command",
     "input": "Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))"
+  },
+  {
+    "id": "doc_install_curl_then_python",
+    "description": "v0.3.0 regression: apt curl + python",
+    "mode": "document",
+    "input": "Steps:\n```\nsudo apt install -y curl git\npython3 main.py\n```"
+  },
+  {
+    "id": "doc_install_curl_then_node",
+    "description": "v0.3.0 regression: apt curl + npm start",
+    "mode": "document",
+    "input": "```\napt-get install -y curl\nnode server.js\n```"
+  },
+  {
+    "id": "doc_health_check_then_node",
+    "description": "v0.3.0 regression: curl localhost then node",
+    "mode": "document",
+    "input": "Repro:\n```\ncurl http://localhost:8080/health\nnode client.js\n```"
+  },
+  {
+    "id": "doc_dataset_then_local_script",
+    "description": "v0.3.0 regression: download dataset + train",
+    "mode": "document",
+    "input": "```\nwget https://data.example.org/train.csv\npython3 train.py\n```"
+  },
+  {
+    "id": "doc_model_then_local_binary",
+    "description": "v0.3.0 regression: download model + run",
+    "mode": "document",
+    "input": "```\ncurl -LO https://models.example.org/m.gguf\n./llama-cli -m m.gguf\n```"
+  },
+  {
+    "id": "doc_dockerfile_installs_curl",
+    "description": "v0.3.0 regression: Dockerfile",
+    "mode": "document",
+    "input": "```dockerfile\nRUN apt-get install -y curl\nCMD python3 app.py\n```"
+  },
+  {
+    "id": "doc_ci_ping_then_pytest",
+    "description": "v0.3.0 regression: CI yaml",
+    "mode": "document",
+    "input": "```yaml\nrun: |\n  curl -sS https://api.example.com/ping\n  python3 -m pytest\n```"
+  },
+  {
+    "id": "doc_python_traceback_subprocess",
+    "description": "v0.3.0 regression: python traceback",
+    "mode": "document",
+    "input": "```\n$ python3 app.py\n  File \"/usr/lib/python3/subprocess.py\", line 5\n    r = requests.get(\"https://api.example.com\")\nConnectionError\n```"
   }
 ]

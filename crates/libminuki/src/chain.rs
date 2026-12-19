@@ -1,0 +1,513 @@
+//! Follows downloaded files by name and reports when one of them is executed.
+//!
+//! "A download, then some program on a later line" describes most bug reports and setup guides.
+//! What makes a chain dangerous is that the *same file* is fetched and then run, so this module
+//! records where each download lands and looks for that name being executed.
+
+use std::collections::HashSet;
+
+const MAX_NESTING: usize = 3;
+
+/// Returns true if `lower` (already lowercased) downloads a file and then runs that file.
+pub(crate) fn runs_downloaded_file(lower: &str) -> bool {
+    let mut tracker = Tracker::default();
+    tracker.scan(lower, 0)
+}
+
+/// Base name of a command or file: `"/usr/bin/curl"` -> `curl`, `$env:temp\a.exe` -> `a.exe`.
+pub(crate) fn base_name(token: &str) -> &str {
+    let token = token.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    token.rsplit(['/', '\\']).next().unwrap_or(token)
+}
+
+/// Interpreters that execute a script operand or their standard input.
+pub(crate) fn is_interpreter(base: &str) -> bool {
+    matches!(
+        base.strip_suffix(".exe").unwrap_or(base),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "ash"
+            | "fish"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "php"
+            | "lua"
+            | "osascript"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+    ) || is_python(base)
+}
+
+/// `python`, `python3`, `python3.12`, `py`.
+pub(crate) fn is_python(base: &str) -> bool {
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    base == "py"
+        || base
+            .strip_prefix("python")
+            .is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
+/// Skips programs and keywords that only launch what follows (`sudo -u root`, `nohup`, `env A=b`,
+/// `then`) and returns the index of the command that really runs.
+pub(crate) fn skip_wrappers<S: AsRef<str>>(tokens: &[S]) -> usize {
+    let mut i = 0usize;
+    while let Some(tok) = tokens.get(i) {
+        let value_flags: &[&str] = match base_name(tok.as_ref()) {
+            "sudo" | "doas" => &[
+                "-u", "--user", "-g", "--group", "-p", "-C", "-c", "-h", "-r", "-t", "-U", "-D",
+            ],
+            "env" => &["-u", "-C", "-c"],
+            "xargs" => &["-I", "-i", "-n", "-P", "-p", "-L", "-l", "-d", "-a", "-s"],
+            "nice" | "ionice" => &["-n", "-c"],
+            "timeout" => &["-k", "-s"],
+            "stdbuf" => &["-i", "-o", "-e"],
+            "exec" => &["-a"],
+            "nohup" | "command" | "builtin" | "time" | "setsid" | "busybox" | "toybox" | "call"
+            | "if" | "then" | "do" | "else" | "while" | "until" | "!" | "$" | ">" => &[],
+            _ => return i,
+        };
+        let wrapper = base_name(tok.as_ref());
+        i += 1;
+        while let Some(arg) = tokens.get(i) {
+            let arg = arg.as_ref();
+            if arg.starts_with('-') && arg.len() > 1 {
+                i += 1;
+                // `xargs -i` and `-l` take an optional value only when glued on.
+                let optional = wrapper == "xargs" && matches!(arg, "-i" | "-l" | "-p");
+                if value_flags.contains(&arg) && !optional {
+                    i += 1;
+                }
+            } else if (matches!(wrapper, "env" | "sudo" | "doas") && arg.contains('='))
+                || (wrapper == "timeout" && arg.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    i
+}
+
+#[derive(Default)]
+struct Tracker {
+    files: HashSet<String>,
+}
+
+impl Tracker {
+    fn scan(&mut self, text: &str, depth: usize) -> bool {
+        let mut from_download = false;
+        let mut previous_head = String::new();
+
+        for cmd in split_commands(text) {
+            let carries_download = cmd.piped && from_download;
+            let mut tokens = &cmd.tokens[..];
+            // `$r = iwr ...` and `r=...`
+            if tokens.len() > 2 && tokens[1] == "=" {
+                tokens = &tokens[2..];
+            }
+            let tokens = &tokens[skip_wrappers(tokens).min(tokens.len())..];
+            let Some(first) = tokens.first() else {
+                continue;
+            };
+            let args = &tokens[1..];
+            let base = base_name(first);
+            let head = base.strip_suffix(".exe").unwrap_or(base);
+
+            let is_download = self.record_download(head, args);
+            from_download = is_download || carries_download;
+
+            if from_download {
+                for target in redirect_targets(tokens, '>') {
+                    self.track(target);
+                }
+                if matches!(
+                    head,
+                    "tee" | "tee-object" | "out-file" | "set-content" | "dd"
+                ) {
+                    for arg in args.iter().filter(|a| !a.starts_with('-')) {
+                        self.track(arg.strip_prefix("of=").unwrap_or(arg));
+                    }
+                }
+            }
+
+            // `(New-Object Net.WebClient).DownloadFile('url', 'a.exe')`: the arguments follow `(`.
+            if previous_head.ends_with(".downloadfile") {
+                for arg in tokens.iter().filter(|a| !a.contains("://")) {
+                    self.track(arg);
+                }
+                previous_head.clear();
+                continue;
+            } else if previous_head.ends_with("::start") && self.is_tracked(first) {
+                return true;
+            }
+            previous_head = tokens.last().cloned().unwrap_or_default();
+
+            // `mv a b` and `cp a b` keep the content.
+            if matches!(
+                head,
+                "mv" | "cp"
+                    | "move"
+                    | "copy"
+                    | "ren"
+                    | "rename"
+                    | "install"
+                    | "ln"
+                    | "move-item"
+                    | "copy-item"
+                    | "rename-item"
+            ) {
+                if args.iter().any(|a| self.is_tracked(a)) {
+                    if let Some(dest) = args.last() {
+                        self.track(dest);
+                    }
+                }
+                continue;
+            }
+
+            if !is_download && self.is_execution(head, first, tokens, args, depth) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Records output files of a download command. Returns false if `head` is not one.
+    fn record_download(&mut self, head: &str, args: &[String]) -> bool {
+        match head {
+            "curl" | "wget" => {
+                let is_curl = head == "curl";
+                let (short, long) = if is_curl {
+                    ('o', "--output")
+                } else {
+                    ('o', "--output-document") // `-O`, lowercased
+                };
+                let mut named = false;
+                let mut remote_name = !is_curl;
+                let mut i = 0usize;
+                while i < args.len() {
+                    let arg = args[i].as_str();
+                    if arg == long {
+                        i += 1;
+                        if let Some(value) = args.get(i) {
+                            self.track(value);
+                            named = true;
+                        }
+                    } else if let Some(value) =
+                        arg.strip_prefix(long).and_then(|r| r.strip_prefix('='))
+                    {
+                        self.track(value);
+                        named = true;
+                    } else if arg.starts_with("--remote-name") {
+                        remote_name = true;
+                    } else if arg.starts_with('-') && !arg.starts_with("--") {
+                        // Input is lowercased, so curl's `-O` (URL name) and `-o file` look alike.
+                        // Recording both readings is safe: a name only matters if it is run.
+                        if let Some(at) = arg.find(short) {
+                            remote_name = true;
+                            let glued = &arg[at + 1..];
+                            if glued.is_empty() {
+                                if let Some(value) = args.get(i + 1) {
+                                    self.track(value);
+                                }
+                            } else {
+                                self.track(glued);
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                if remote_name || !named {
+                    for url in args.iter().filter(|a| !a.starts_with('-')) {
+                        if remote_name && (url.contains("://") || url.contains('/')) {
+                            self.track(url.split(['?', '#']).next().unwrap_or(url));
+                        }
+                    }
+                }
+                true
+            }
+            "irm" | "iwr" | "invoke-restmethod" | "invoke-webrequest" => {
+                for pair in args.windows(2) {
+                    if pair[0].starts_with("-o") {
+                        self.track(&pair[1]);
+                    }
+                }
+                true
+            }
+            "start-bitstransfer" | "certutil" | "bitsadmin" => {
+                let has_remote = args.iter().any(|a| a.contains("://") || a.contains("\\\\"));
+                for arg in args.iter().filter(|a| has_remote && !a.starts_with('-')) {
+                    self.track(arg);
+                }
+                has_remote
+            }
+            _ => false,
+        }
+    }
+
+    fn is_execution(
+        &mut self,
+        head: &str,
+        first: &str,
+        tokens: &[String],
+        args: &[String],
+        depth: usize,
+    ) -> bool {
+        if self.is_tracked(first) {
+            return true;
+        }
+        let operand = |skip_slash: bool| {
+            args.iter().find(|a| {
+                !a.is_empty() && !a.starts_with('-') && !(skip_slash && a.starts_with('/'))
+            })
+        };
+
+        if matches!(head, "source" | ".") {
+            return args.first().is_some_and(|a| self.is_tracked(a));
+        }
+        if matches!(
+            head,
+            "start" | "start-process" | "saps" | "ii" | "invoke-item" | "open"
+        ) {
+            return operand(head == "start")
+                .is_some_and(|a| !is_data_file(a) && self.is_tracked(a));
+        }
+        if matches!(
+            head,
+            "wscript" | "cscript" | "mshta" | "rundll32" | "regsvr32" | "msiexec" | "installutil"
+        ) {
+            return args.iter().any(|a| self.is_tracked(a));
+        }
+        if head == "wmic" || head == "forfiles" {
+            return args.iter().any(|a| self.is_tracked(a));
+        }
+        if !is_interpreter(head) {
+            return false;
+        }
+
+        if redirect_targets(tokens, '<').any(|f| self.is_tracked(f)) {
+            return true;
+        }
+        // Inline code: `bash -c "..."`, `cmd /c ...`, `powershell -command ...`.
+        let is_shell = !matches!(head, "perl" | "ruby" | "node" | "php" | "lua" | "osascript")
+            && !is_python(head);
+        if is_shell {
+            let code_at = args.iter().position(|a| {
+                matches!(a.as_str(), "/c" | "/k" | "/r" | "-command")
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.len() <= 5
+                        && a.ends_with('c'))
+            });
+            if let Some(at) = code_at {
+                return depth < MAX_NESTING && self.scan(&args[at + 1..].join(" "), depth + 1);
+            }
+        }
+        // PowerShell flags take values, so the script follows `-File` or any of its prefixes.
+        if matches!(head, "powershell" | "pwsh") {
+            let file_flag = args
+                .windows(2)
+                .find(|w| w[0].len() > 1 && "-file".starts_with(w[0].as_str()));
+            if let Some(pair) = file_flag {
+                return self.is_tracked(&pair[1]);
+            }
+            return args.iter().any(|a| self.is_tracked(a));
+        }
+        // Only the script itself: `python3 train.py data.csv` does not execute `data.csv`.
+        operand(head == "cmd").is_some_and(|a| self.is_tracked(a))
+    }
+
+    fn track(&mut self, path: &str) {
+        let name = base_name(path);
+        if !matches!(name, "" | "-" | "." | ".." | "null" | "nul" | "$null") {
+            self.files.insert(name.to_string());
+        }
+    }
+
+    fn is_tracked(&self, path: &str) -> bool {
+        let name = base_name(path);
+        self.files.contains(name) || (!self.files.is_empty() && name.contains('*'))
+    }
+}
+
+/// Files that a launcher opens in a viewer rather than runs.
+fn is_data_file(path: &str) -> bool {
+    path.rsplit('.').next().is_some_and(|ext| {
+        matches!(
+            ext,
+            "csv"
+                | "json"
+                | "pdf"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "svg"
+                | "txt"
+                | "md"
+                | "log"
+                | "xml"
+                | "yaml"
+                | "yml"
+                | "zip"
+                | "mp4"
+        )
+    })
+}
+
+/// Targets of `> file`, `>file`, `>> file`, `< file`. Skips `2>&1` and process substitution.
+fn redirect_targets<'a>(tokens: &'a [String], op: char) -> impl Iterator<Item = &'a str> {
+    tokens.iter().enumerate().filter_map(move |(i, tok)| {
+        let at = tok.find(op)?;
+        let glued = tok[at..].trim_start_matches(op);
+        let target = if glued.is_empty() {
+            tokens.get(i + 1)?.as_str()
+        } else {
+            glued
+        };
+        (!target.starts_with('&')).then_some(target)
+    })
+}
+
+struct Command {
+    tokens: Vec<String>,
+    /// True if this command reads the previous one's output.
+    piped: bool,
+}
+
+/// Splits shell-like text into commands. Quoted separators do not split, quotes are removed,
+/// and backslashes stay literal because they are path separators on Windows.
+fn split_commands(text: &str) -> Vec<Command> {
+    let mut commands = Vec::new();
+    let mut piped = false;
+
+    for line in text.lines() {
+        let mut tokens: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut quoted_empty = false;
+        // Set once a quote has no partner on this line, so the search runs at most once per kind.
+        let (mut lone_single, mut lone_double) = (false, false);
+        let mut chars = line.char_indices().peekable();
+
+        macro_rules! end_token {
+            () => {
+                if !current.is_empty() || quoted_empty {
+                    tokens.push(std::mem::take(&mut current));
+                }
+                quoted_empty = false;
+            };
+        }
+        macro_rules! end_command {
+            ($next_piped:expr) => {
+                end_token!();
+                if !tokens.is_empty() {
+                    commands.push(Command {
+                        tokens: std::mem::take(&mut tokens),
+                        piped,
+                    });
+                    piped = $next_piped;
+                } else if $next_piped {
+                    piped = true;
+                }
+            };
+        }
+
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '"' | '\'' => {
+                    let lone = if ch == '"' {
+                        &mut lone_double
+                    } else {
+                        &mut lone_single
+                    };
+                    let close = if *lone {
+                        None
+                    } else {
+                        line[idx + 1..].find(ch)
+                    };
+                    let Some(len) = close else {
+                        *lone = true;
+                        continue;
+                    };
+                    let end = idx + 1 + len;
+                    current.push_str(&line[idx + 1..end]);
+                    quoted_empty |= len == 0;
+                    while chars.next_if(|(i, _)| *i <= end).is_some() {}
+                }
+                '#' if current.is_empty() => break,
+                '&' if current.ends_with('>') || chars.peek().is_some_and(|(_, c)| *c == '>') => {
+                    current.push(ch); // `2>&1`, `&> file`
+                }
+                '|' => {
+                    let is_or = chars.next_if(|(_, c)| *c == '|').is_some();
+                    end_command!(!is_or);
+                }
+                '(' | ')' | '{' | '}' | ';' | '&' => {
+                    let keep_pipe = piped && tokens.is_empty() && current.is_empty() && ch == '&';
+                    end_command!(keep_pipe);
+                }
+                ',' => {
+                    end_token!();
+                }
+                c if c.is_whitespace() => {
+                    end_token!();
+                }
+                '`' => {}
+                // `bash<a` and `curl ...>a` need no spaces. Keep `2>` and `<(` intact.
+                '<' | '>'
+                    if current
+                        .bytes()
+                        .any(|b| !b.is_ascii_digit() && b != b'>' && b != b'&') =>
+                {
+                    end_token!();
+                    current.push(ch);
+                }
+                c => current.push(c),
+            }
+        }
+        end_command!(false);
+        let _ = quoted_empty;
+    }
+    commands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_commands_and_respects_quotes() {
+        let cmds = split_commands(
+            "curl \"http://a.example/x?a=1&b=2\" -o a 2>&1 | tee b; echo 'c;d' # e; f",
+        );
+        let tokens: Vec<_> = cmds.iter().map(|c| c.tokens.join(" ")).collect();
+        assert_eq!(
+            tokens,
+            [
+                "curl http://a.example/x?a=1&b=2 -o a 2>&1",
+                "tee b",
+                "echo c;d"
+            ]
+        );
+        assert!(cmds[1].piped && !cmds[2].piped);
+    }
+
+    #[test]
+    fn wrappers_are_skipped_with_their_flags() {
+        for (text, expected) in [
+            ("sudo -u root bash", "bash"),
+            ("env -S bash", "bash"),
+            ("env A=b nohup sh", "sh"),
+            ("timeout -k 5 30s sh", "sh"),
+            ("xargs -0 -I {} sh -c", "sh"),
+            ("apt install curl", "apt"),
+        ] {
+            let tokens: Vec<&str> = text.split(' ').collect();
+            assert_eq!(tokens[skip_wrappers(&tokens)], expected, "{text}");
+        }
+    }
+}

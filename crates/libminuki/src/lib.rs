@@ -7,6 +7,7 @@
 
 mod allowlist;
 mod base64;
+mod chain;
 mod credentials;
 mod deobfuscate;
 mod installer;
