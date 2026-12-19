@@ -109,7 +109,9 @@ runs:
       run: |
         set -euo pipefail
         ARGS=(github-check --critical-action "$CRITICAL_ACTION")
-        if [ "$BLOCK_USER" != "true" ]; then
+        if [ "$BLOCK_USER" = "true" ]; then
+          ARGS+=(--block-user)
+        else
           ARGS+=(--no-block)
         fi
         if [ "$DRY_RUN" = "true" ]; then

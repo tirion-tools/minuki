@@ -49,14 +49,15 @@ fn adversarial_pathological_inputs_never_panic_or_hang() {
         &"%COMSPEC:~-999999,999999%%COMSPEC:~0,1%".repeat(500),
     ];
 
+    let limit_ms: u128 = if cfg!(debug_assertions) { 2_000 } else { 500 };
     for (idx, sample) in pathological.iter().enumerate() {
         let start = Instant::now();
         let _ = inspect(sample);
         let _ = inspect_document(sample);
         let elapsed = start.elapsed();
         assert!(
-            elapsed.as_millis() < 500,
-            "pathological case #{idx} took too long: {elapsed:?}"
+            elapsed.as_millis() < limit_ms,
+            "pathological case #{idx} took too long: {elapsed:?} (limit {limit_ms}ms)"
         );
     }
 }
