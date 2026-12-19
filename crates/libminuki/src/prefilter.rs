@@ -65,12 +65,16 @@ pub fn may_contain_command_lure(input: &str) -> bool {
                 }
             }
 
-            // Process substitution `<(` or here-string `<<<` or stdin redirect `<~` / `<$`
+            // Process substitution `<(`, here-string `<<<`, stdin redirect `<~` / `<$`,
+            // or HTML `<pre>` blocks (which can hide split inline tags like `<span>cu</span>rl`).
             b'<' => {
                 if i + 1 < len {
                     let next = bytes[i + 1];
                     if matches!(next, b'(' | b'~' | b'$')
                         || (i + 2 < len && next == b'<' && bytes[i + 2] == b'<')
+                        || (starts_with_ignore_ascii_case(&bytes[i + 1..], b"pre")
+                            && i + 4 < len
+                            && matches!(bytes[i + 4], b'>' | b' ' | b'\t' | b'\n' | b'\r'))
                     {
                         return true;
                     }
@@ -127,7 +131,14 @@ pub fn may_contain_command_lure(input: &str) -> bool {
             }
 
             // PowerShell call operator `&("i"+"ex")` / `& (Get-Command ...)`
+            // or HTML entity evasion (`&vert;`, `&#124;`, `&#x7c;`)
             b'&' => {
+                if i + 1 < len
+                    && (bytes[i + 1] == b'#'
+                        || starts_with_ignore_ascii_case(&bytes[i + 1..], b"vert;"))
+                {
+                    return true;
+                }
                 let mut j = i + 1;
                 while j < len && bytes[j] == b' ' {
                     j += 1;
@@ -150,13 +161,16 @@ pub fn may_contain_command_lure(input: &str) -> bool {
                 }
             }
 
-            // Wildcard PowerShell lookup (`*i*e*x`, `*voke-ex`)
+            // Wildcard PowerShell lookup (`*i*e*x`, `*voke-ex`) or Markdown mid-word bold split (`**cu**rl`, `c**u**rl`)
             b'*' => {
                 if i + 1 < len
                     && bytes[i + 1].is_ascii_alphabetic()
                     && i + 2 < len
                     && bytes[i + 2] == b'*'
                 {
+                    return true;
+                }
+                if i + 1 < len && bytes[i + 1] == b'*' && markdown_bold_word_split(bytes, i) {
                     return true;
                 }
             }
@@ -300,6 +314,7 @@ fn flag_marker_ahead(rest: &[u8]) -> bool {
 
 fn slash_marker_ahead(rest: &[u8]) -> bool {
     starts_with_ignore_ascii_case(rest, b"dev/tcp/")
+        || starts_with_ignore_ascii_case(rest, b"dev/udp/")
         || starts_with_ignore_ascii_case(rest, b"urlcache")
         || starts_with_ignore_ascii_case(rest, b"transfer")
         || starts_with_ignore_ascii_case(rest, b"i:")
@@ -365,12 +380,15 @@ fn is_trigger_word(word: &[u8]) -> bool {
             | b"s_client"
             | b"nc"
             | b"ncat"
+            | b"netcat"
             | b"socat"
             // Execution / interpreters / LOLBins / PowerShell & shell primitives
             | b"powershell"
             | b"pwsh"
             | b"iex"
             | b"invoke-expression"
+            | b"icm"
+            | b"invoke-command"
             | b"mshta"
             | b"msiexec"
             | b"regsvr32"
@@ -404,7 +422,12 @@ fn is_trigger_word(word: &[u8]) -> bool {
             | b"frombase64"
             | b"base64"
             | b"add-mppreference"
+            | b"set-mppreference"
             | b"set-executionpolicy"
+            | b"windefend"
+            | b"disablerealtimemonitoring"
+            | b"amsiinitfailed"
+            | b"amsiutils"
             | b"get-command"
             | b"gcm"
             | b"get-alias"
@@ -447,9 +470,35 @@ fn is_trigger_word(word: &[u8]) -> bool {
     )
 }
 
+/// Detects Markdown mid-word bold splits like `**cu**rl` or `c**u**rl` while ignoring normal
+/// bold phrases like `**Important:**` or `**release notes**`.
+fn markdown_bold_word_split(bytes: &[u8], i: usize) -> bool {
+    let len = bytes.len();
+    // Mid-word `c**u**rl`: letter immediately before `**` and letter immediately after `**`
+    if i > 0 && bytes[i - 1].is_ascii_alphabetic() && i + 2 < len && bytes[i + 2].is_ascii_alphabetic() {
+        return true;
+    }
+    // Opening `**cu**rl`: 1..=12 ASCII letters inside `**...**` immediately glued to a trailing letter
+    if i + 2 >= len || !bytes[i + 2].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut j = i + 2;
+    let limit = (i + 15).min(len);
+    while j < limit && bytes[j].is_ascii_alphabetic() {
+        j += 1;
+    }
+    j + 2 < len && bytes[j] == b'*' && bytes[j + 1] == b'*' && bytes[j + 2].is_ascii_alphabetic()
+}
+
 #[inline]
 fn is_confusable_script(ch: char) -> bool {
-    matches!(ch, '\u{0370}'..='\u{03FF}' | '\u{0400}'..='\u{04FF}')
+    matches!(
+        ch,
+        '\u{0370}'..='\u{03FF}'
+            | '\u{0400}'..='\u{04FF}'
+            | '\u{0530}'..='\u{058F}'
+            | '\u{13A0}'..='\u{13FF}'
+    )
 }
 
 fn has_suspicious_unicode(text: &str) -> bool {
@@ -458,13 +507,26 @@ fn has_suspicious_unicode(text: &str) -> bool {
     for ch in text.chars() {
         if matches!(
             ch,
-            '\u{200B}'..='\u{200F}'
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2060}'..='\u{2069}'
                 | '\u{229E}'
                 | '\u{FEFF}'
                 | '\u{FF01}'..='\u{FF5E}'
+                | '\u{02B0}'..='\u{02FF}'
+                | '\u{1D2C}'..='\u{1D6A}'
+                | '\u{2071}'
+                | '\u{207F}'
+                | '\u{2460}'..='\u{24FF}'
+                | '\u{1D400}'..='\u{1D7FF}'
         ) {
+            return true;
+        }
+        if ('\u{2100}'..='\u{214F}').contains(&ch) && !matches!(ch, '\u{2116}' | '\u{2122}') {
             return true;
         }
         let ascii_alpha = ch.is_ascii_alphabetic();

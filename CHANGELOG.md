@@ -2,6 +2,10 @@
 
 All notable changes to Minuki are documented here.
 
+## v0.5.5 — 2026-12-19
+
+- Closed 4 document-mode prefilter bypass and parity gaps in `prefilter.rs` and `document.rs`: HTML `<pre>` / `&vert;` / numeric entity (`&#...;`) split-tag evasion, Markdown mid-word bold splits (`**cu**rl`, `c**u**rl`), invisible/styled Unicode parity (`U+00AD`, `U+034F`, `U+061C`, `U+180E`, NFKC Mathematical Alphanumeric/superscript/enclosed letters, Armenian/Cherokee confusables), and missing `rules.rs` keywords (`set-mppreference`, `amsiinitfailed`, `amsiutils`, `windefend`, `disablerealtimemonitoring`, `icm`, `invoke-command`, `netcat`, `/dev/udp/`).
+
 ## v0.5.4 — 2026-12-19
 
 - Added a zero-allocation, single-pass fast prefilter (`libminuki::may_contain_command_lure`) and wired it as a document-mode fast-exit in `inspect_document` so ordinary prose and plain-URL comments/emails skip Markdown/HTML parsing and deobfuscation with zero drift from `libminuki`'s ruleset.
