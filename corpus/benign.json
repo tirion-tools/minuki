@@ -139,8 +139,8 @@
   },
   {
     "id": "ps_encoded_benign_write_host",
-    "description": "Benign PowerShell -EncodedCommand printing a build message (must stay below High)",
-    "mode": "command",
+    "description": "Benign PowerShell -EncodedCommand printing a build message (must stay at Medium)",
+    "mode": "command", "max_severity": "medium",
     "input": "powershell -EncodedCommand VwByAGkAdABlAC0ASABvAHMAdAAgACIASABlAGwAbABvACAAZgByAG8AbQAgAGIAdQBpAGwAZAAiAA=="
   },
   {
@@ -310,5 +310,41 @@
     "description": "v0.3.0 regression: python traceback",
     "mode": "document",
     "input": "```\n$ python3 app.py\n  File \"/usr/lib/python3/subprocess.py\", line 5\n    r = requests.get(\"https://api.example.com\")\nConnectionError\n```"
+  },
+  {
+    "id": "nodesource_official_setup_22",
+    "description": "Official NodeSource Debian/Ubuntu setup script",
+    "mode": "command",
+    "input": "curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -"
+  },
+  {
+    "id": "cat_unrelated_file_pipe_bash_after_curl",
+    "description": "Unrelated local script piped to bash after downloading a different file",
+    "mode": "command",
+    "input": "curl -s http://data.example/x.json -o x.json && cat local-build.sh | bash"
+  },
+  {
+    "id": "start_process_unrelated_after_download",
+    "description": "Start-Process launching an unrelated local tool after an API fetch",
+    "mode": "command",
+    "input": "iwr https://api.example/status.json -OutFile status.json; Start-Process notepad.exe"
+  },
+  {
+    "id": "cmd_c_unrelated_after_download",
+    "description": "cmd /c running a local command after an unrelated download",
+    "mode": "command",
+    "input": "curl -s https://api.example/data.csv -o data.csv && cmd /c dir"
+  },
+  {
+    "id": "doc_two_block_unrelated_script",
+    "description": "Two separate code blocks where block 2 runs an unrelated script",
+    "mode": "document",
+    "input": "Download the fixture:\n```sh\ncurl -s https://data.example/sample.csv -o sample.csv\n```\nThen run tests:\n```sh\nbash run-tests.sh\n```"
+  },
+  {
+    "id": "doc_two_block_allowlisted_docker",
+    "description": "Official Docker installer split across two code blocks",
+    "mode": "document",
+    "input": "Step 1:\n```sh\ncurl -fsSL https://get.docker.com -o get-docker.sh\n```\nStep 2:\n```sh\nsudo sh get-docker.sh\n```"
   }
 ]

@@ -113,9 +113,14 @@ fn benign_corpus_zero_high_or_critical_false_positives() {
             inspect(input)
         };
 
+        let max_sev = case["max_severity"]
+            .as_str()
+            .map(parse_severity)
+            .unwrap_or(Severity::Info);
+
         assert!(
-            report.severity < Severity::High,
-            "[{id}] FALSE POSITIVE: got {} (summary: {:?}, findings: {:?}, obf: {:?}, urls: {:?})",
+            report.severity <= max_sev,
+            "[{id}] FALSE POSITIVE: expected severity <= {max_sev}, got {} (summary: {:?}, findings: {:?}, obf: {:?}, urls: {:?})",
             report.severity,
             report.summary,
             report.findings,
