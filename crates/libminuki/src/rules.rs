@@ -260,10 +260,18 @@ fn run_command_inspection(
     let already_r2_critical = findings
         .iter()
         .any(|f| f.rule == RuleId::R2 && f.severity == Severity::Critical);
-    if signals.has_download && signals.has_exec && !already_r1 && !already_r2_critical {
+    let has_actionable_r3_context = !extracted_urls.is_empty()
+        || signals.has_remote_non_url_download
+        || has_shell_composition(&analysis_corpus);
+    if signals.has_download
+        && signals.has_exec
+        && has_actionable_r3_context
+        && !already_r1
+        && !already_r2_critical
+    {
         let allowlisted_clean = all_urls_allowlisted
             && !has_obfuscation
-            && !signals.has_evasion_flags
+            && !signals.has_stealth_evasion
             && !signals.has_defender_tamper
             && !signals.has_credential_access
             && lure_detail.is_none()
@@ -393,8 +401,10 @@ fn run_command_inspection(
 #[derive(Debug, Default)]
 struct PrimitiveSignals {
     has_download: bool,
+    has_remote_non_url_download: bool,
     has_exec: bool,
     has_evasion_flags: bool,
+    has_stealth_evasion: bool,
     has_defender_tamper: bool,
     has_credential_access: bool,
     has_exfil: bool,
@@ -495,7 +505,7 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         push_hit(&mut sig.exec_hits, "regsvr32");
     }
 
-    if (has_word(&lower, "msiexec") || has_word(&lower, "msiexec.exe")) && !urls.is_empty() {
+    if has_remote_msiexec(&lower) {
         sig.has_download = true;
         sig.has_exec = true;
         push_hit(&mut sig.download_hits, "msiexec");
@@ -519,6 +529,7 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
     // CrashFix / NexShield: `finger.exe user@host` remote script staging over TCP/79
     if (has_word(&lower, "finger") || has_word(&lower, "finger.exe")) && lower.contains('@') {
         sig.has_download = true;
+        sig.has_remote_non_url_download = true;
         push_hit(&mut sig.download_hits, "finger.exe");
     }
 
@@ -529,6 +540,7 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         && (lower.contains("=txt") || lower.contains(" txt"))
     {
         sig.has_download = true;
+        sig.has_remote_non_url_download = true;
         push_hit(&mut sig.download_hits, "DNS TXT lookup");
     }
 
@@ -588,7 +600,19 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
     if has_ps_dynamic_exec_evasion(&lower) {
         sig.has_exec = true;
         sig.has_evasion_flags = true;
+        sig.has_stealth_evasion = true;
         push_hit(&mut sig.exec_hits, "PowerShell dynamic command lookup");
+    }
+
+    // Python inline code execution (`python3 -c "import requests; exec(...)"`)
+    if (has_word(&lower, "python") || has_word(&lower, "python3"))
+        && (lower.contains("exec(")
+            || lower.contains("eval(")
+            || lower.contains("os.system(")
+            || lower.contains("subprocess."))
+    {
+        sig.has_exec = true;
+        push_hit(&mut sig.exec_hits, "python exec");
     }
 
     // macOS ClickFix / AMOS: `osascript -e 'do shell script ...'`
@@ -604,6 +628,7 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         && lower.contains("--headless")
     {
         sig.has_evasion_flags = true;
+        sig.has_stealth_evasion = true;
         if sig.has_download
             || has_word(&lower, "cmd")
             || has_word(&lower, "cmd.exe")
@@ -651,29 +676,43 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
     }
 
     // --- Evasion flags ---
+    // Stealth / hiding flags are never allowlisted even with official installer URLs.
     for flag in [
         "-windowstyle hidden",
         "-windowstyle h",
         "-w hidden",
         "-w h ",
         "-win hidden",
+        "--headless",
+    ] {
+        if lower.contains(flag) {
+            sig.has_evasion_flags = true;
+            sig.has_stealth_evasion = true;
+        }
+    }
+    if lower.ends_with("-w h") {
+        sig.has_evasion_flags = true;
+        sig.has_stealth_evasion = true;
+    }
+
+    // ExecutionPolicy bypass escalates untrusted URLs to Critical, while plain allowlisted
+    // official installers (e.g. uv, Chocolatey) that document `-ExecutionPolicy ByPass` stay quiet.
+    for flag in [
         "-ep bypass",
         "-exec bypass",
         "-executionpolicy bypass",
         "-executionpolicy unrestricted",
-        "--headless",
+        "set-executionpolicy bypass",
     ] {
         if lower.contains(flag) {
             sig.has_evasion_flags = true;
         }
     }
-    if lower.ends_with("-w h") {
-        sig.has_evasion_flags = true;
-    }
 
-    // FileFix whitespace-padding trick: 32+ spaces followed by `#` to scroll command off Explorer address bar
+    // FileFix whitespace-padding trick: 24+ spaces followed by `#` to scroll command off Explorer address bar
     if has_filefix_comment_padding(text) && (sig.has_download || sig.has_exec) {
         sig.has_evasion_flags = true;
+        sig.has_stealth_evasion = true;
     }
 
     // macOS Gatekeeper quarantine stripping paired with download/exec
@@ -681,6 +720,7 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         && (sig.has_download || sig.has_exec)
     {
         sig.has_evasion_flags = true;
+        sig.has_stealth_evasion = true;
     }
 
     // --- R5: Defender / AMSI / Gatekeeper tampering ---
@@ -735,6 +775,8 @@ fn detect_pipe_to_interpreter(lower: &str) -> Option<&'static str> {
             search = &search[pipe_idx + 2..];
             continue;
         }
+        // Handle bash `|&` (pipe stdout+stderr into next command)
+        let after = after.strip_prefix('&').unwrap_or(after).trim_start();
         // Stop at the next pipe: `|sh|tee` still runs `sh`, and rescanning the rest of the input
         // for every pipe would be quadratic.
         let stage = after.split('|').next().unwrap_or("");
@@ -743,13 +785,29 @@ fn detect_pipe_to_interpreter(lower: &str) -> Option<&'static str> {
             search = &search[pipe_idx + 1..];
             continue;
         };
-        // Skip leading `sudo` / `doas` / `env` and their short flags (`sudo -E sh`, `env bash`)
+        // Skip leading `sudo` / `doas` / `env`, their flags (including `-u root`), and `KEY=VAL`.
         while matches!(first, "sudo" | "doas" | "env" | "/usr/bin/env") {
-            let Some(next) = tokens.next() else { break };
-            if next.starts_with('-') {
-                first = tokens.next().unwrap_or("");
-            } else {
+            let wrapper = first;
+            first = "";
+            while let Some(next) = tokens.next() {
+                if next.starts_with('-') {
+                    let takes_value = match wrapper {
+                        "sudo" | "doas" => matches!(
+                            next,
+                            "-u" | "--user" | "-g" | "--group" | "-p" | "-C" | "-h" | "-r" | "-t" | "-U"
+                        ),
+                        _ => matches!(next, "-u" | "-C" | "-S"),
+                    };
+                    if takes_value {
+                        tokens.next();
+                    }
+                    continue;
+                }
+                if (wrapper == "env" || wrapper == "/usr/bin/env") && next.contains('=') {
+                    continue;
+                }
                 first = next;
+                break;
             }
         }
         // Strip leading path (`/bin/bash` -> `bash`) and trailing punctuation
@@ -766,7 +824,19 @@ fn detect_pipe_to_interpreter(lower: &str) -> Option<&'static str> {
             "dash" => Some("dash"),
             "ksh" => Some("ksh"),
             "ash" => Some("ash"),
-            "python" | "python3" => Some("python"),
+            "python" | "python3" => {
+                // Read-only stdlib formatters (`python3 -m json.tool`, `-m pprint`) do not execute stdin.
+                let rest: Vec<&str> = tokens.collect();
+                let is_safe_formatter = rest
+                    .windows(2)
+                    .any(|w| w[0] == "-m" && matches!(w[1], "json.tool" | "pprint" | "html"))
+                    && !rest.iter().any(|t| *t == "-c" || t.starts_with("-c"));
+                if is_safe_formatter {
+                    None
+                } else {
+                    Some("python")
+                }
+            }
             "perl" => Some("perl"),
             "ruby" => Some("ruby"),
             "node" => Some("node"),
@@ -791,40 +861,154 @@ fn has_shell_eval_or_subshell(lower: &str) -> bool {
         || lower.contains("zsh -c"))
         && (lower.contains("$(") || lower.contains('`'));
     let has_eval = has_word(lower, "eval") && (lower.contains("$(") || lower.contains('`'));
-    let has_proc_sub = (lower.contains("source <(") || lower.contains(". <("))
+    let has_proc_sub = (lower.contains("source <(")
+        || lower.contains(". <(")
+        || lower.contains("sh <(")
+        || lower.contains("bash <(")
+        || lower.contains("zsh <(")
+        || lower.contains("dash <(")
+        || lower.contains("ksh <("))
         && (lower.contains("curl") || lower.contains("wget"));
     has_c_exec || has_eval || has_proc_sub
 }
 
 fn has_chained_file_exec(lower: &str) -> bool {
-    if lower.contains("chmod +x")
-        || lower.contains("chmod 755")
-        || lower.contains("chmod 777")
-        || lower.contains("com.apple.quarantine")
-    {
+    if lower.contains("com.apple.quarantine") {
         return true;
     }
-    for sep in ["&&", ";", "&"] {
-        if let Some(pos) = lower.find(sep) {
-            let after = lower[pos + sep.len()..].trim_start();
-            if after.starts_with("./")
-                || after.starts_with(".\\")
-                || after.starts_with("sh ")
-                || after.starts_with("bash ")
-                || after.starts_with("python")
-                || after.starts_with("start ")
-                || after.starts_with("cmd ")
-                || after.ends_with(".exe")
-                || after.contains(".exe ")
-                || after.contains(".ps1")
-                || after.contains(".bat")
-                || after.contains(".vbs")
-            {
-                return true;
+    let mut saw_first = false;
+    for raw_seg in lower.split(['\n', ';', '&']) {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if !saw_first {
+            saw_first = true;
+            continue;
+        }
+        let mut tokens = seg.split_whitespace();
+        let Some(mut first) = tokens.next() else {
+            continue;
+        };
+        while matches!(first, "sudo" | "doas" | "env" | "/usr/bin/env") {
+            let wrapper = first;
+            first = "";
+            while let Some(next) = tokens.next() {
+                if next.starts_with('-') {
+                    if matches!(wrapper, "sudo" | "doas")
+                        && matches!(next, "-u" | "--user" | "-g" | "--group" | "-p")
+                    {
+                        tokens.next();
+                    }
+                    continue;
+                }
+                if (wrapper == "env" || wrapper == "/usr/bin/env") && next.contains('=') {
+                    continue;
+                }
+                first = next;
+                break;
             }
+        }
+        let first_clean = first.trim_matches(|c| matches!(c, '"' | '\''));
+        let base = first_clean.rsplit(['/', '\\']).next().unwrap_or(first_clean);
+        let has_arg = tokens.clone().next().is_some();
+
+        if first_clean.starts_with("./")
+            || first_clean.starts_with(".\\")
+            || first_clean.starts_with("/tmp/")
+            || first_clean.starts_with("/var/tmp/")
+            || first_clean.starts_with("/dev/shm/")
+            || (has_arg
+                && matches!(
+                    base,
+                    "sh" | "bash"
+                        | "zsh"
+                        | "dash"
+                        | "ksh"
+                        | "python"
+                        | "python3"
+                        | "perl"
+                        | "ruby"
+                        | "node"
+                        | "start"
+                        | "start-process"
+                        | "saps"
+                        | "invoke-item"
+                        | "ii"
+                        | "cmd"
+                        | "cmd.exe"
+                ))
+            || first_clean.ends_with(".exe")
+            || first_clean.ends_with(".ps1")
+            || first_clean.ends_with(".bat")
+            || first_clean.ends_with(".vbs")
+            || first_clean.ends_with(".msi")
+            || first_clean.ends_with(".sh")
+        {
+            return true;
         }
     }
     false
+}
+
+/// Returns true only when `msiexec` / `msiexec.exe` receives a remote URL or UNC path in the
+/// same command segment (ignoring trailing `#` comments such as `# see https://docs.example`).
+fn has_remote_msiexec(lower: &str) -> bool {
+    for raw_seg in lower.split(['\n', ';', '&', '|']) {
+        let seg = strip_inline_hash_comment(raw_seg);
+        if !(has_word(seg, "msiexec") || has_word(seg, "msiexec.exe")) {
+            continue;
+        }
+        if seg.contains("http://")
+            || seg.contains("https://")
+            || seg.contains("ftp://")
+            || seg.contains("\\\\")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_inline_hash_comment(seg: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, ch) in seg.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => {
+                let prev_ws = idx == 0
+                    || seg[..idx]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace);
+                if prev_ws {
+                    return &seg[..idx];
+                }
+            }
+            _ => {}
+        }
+    }
+    seg
+}
+
+/// Returns true when the text contains shell command composition syntax (pipe, subshell, chain,
+/// redirect, or explicit invocation parens) rather than bare English prose naming tools.
+fn has_shell_composition(text: &str) -> bool {
+    text.contains('|')
+        || text.contains("$(")
+        || text.contains("<(")
+        || text.contains("&&")
+        || text.contains(';')
+        || text.contains('\n')
+        || text.contains("&(")
+        || text.contains("& (")
+        || text.contains("iex(")
+        || text.contains("iex (")
+        || text.contains("IEX(")
+        || text.contains("IEX (")
+        || text.contains("/dev/tcp/")
 }
 
 /// Detect ClickFix / FileFix / Run-box social engineering lure framing (`R4`).
@@ -1044,7 +1228,166 @@ fn extract_document_snippets(text: &str) -> Vec<String> {
         }
     }
 
+    // HTML `<pre>` / `<code>` blocks and HTML-entity/tag-split lines (GitHub renders raw HTML).
+    if text.contains('<') || text.contains("&#") || text.contains("&amp;") {
+        extract_html_snippets(text, &mut snippets);
+    }
+
     snippets.ordered
+}
+
+/// Extract `<pre>` / `<code>` blocks and HTML-obfuscated lines in linear time.
+/// Decodes common HTML entities (`&#117;`, `&#x75;`, `&amp;`, `&lt;`, `&gt;`, `&quot;`) and
+/// strips inline HTML tags (`<span>`, `<b>`, `<wbr>`, `<!--...-->`) that can split commands.
+fn extract_html_snippets(text: &str, snippets: &mut SnippetSet) {
+    let lower = text.to_ascii_lowercase();
+    for (open_prefix, close_tag) in [("<pre", "</pre>"), ("<code", "</code>")] {
+        let mut pos = 0usize;
+        while let Some(rel) = lower[pos..].find(open_prefix) {
+            let start = pos + rel;
+            let after_name = start + open_prefix.len();
+            let valid_tag = lower
+                .as_bytes()
+                .get(after_name)
+                .is_some_and(|b| *b == b'>' || b.is_ascii_whitespace() || *b == b'/');
+            if !valid_tag {
+                pos = after_name;
+                continue;
+            }
+            let Some(gt_rel) = lower[after_name..].find('>') else {
+                break;
+            };
+            let content_start = after_name + gt_rel + 1;
+            let Some(close_rel) = lower[content_start..].find(close_tag) else {
+                break;
+            };
+            let content_end = content_start + close_rel;
+            let cleaned = normalize_html_fragment(&text[content_start..content_end]);
+            let trimmed = cleaned.trim();
+            if trimmed.len() >= 6 {
+                snippets.push(trimmed);
+            }
+            pos = content_end + close_tag.len();
+        }
+    }
+
+    // Also probe standalone lines that contain HTML tags or character references outside `<pre>`.
+    for line in text.lines() {
+        if !(line.contains('<') || line.contains("&#")) {
+            continue;
+        }
+        let normalized = normalize_html_fragment(line);
+        let cleaned = strip_markdown_line_prefix(normalized.trim());
+        if cleaned.len() >= 8 && line_looks_like_command(cleaned) {
+            snippets.push(cleaned);
+        }
+    }
+}
+
+fn normalize_html_fragment(raw: &str) -> String {
+    // Pass 1: strip HTML comments and inline tags in strict linear time (preserving `<(`).
+    let mut stripped = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut no_more_comment_end = false;
+    while i < n {
+        if bytes[i] == b'<' {
+            // HTML comment `<!-- ... -->`
+            if !no_more_comment_end && raw[i..].starts_with("<!--") {
+                if let Some(end_rel) = raw[i + 4..].find("-->") {
+                    i += 4 + end_rel + 3;
+                    continue;
+                } else {
+                    no_more_comment_end = true;
+                }
+            }
+            // HTML tag `<tag ...>` or `</tag>` (must start with ASCII letter or `/`, bounded scan,
+            // and must not contain an unclosed nested `<` so repeated `<a<a...>` stays O(n)).
+            let next_b = bytes.get(i + 1).copied();
+            if next_b.is_some_and(|b| b.is_ascii_alphabetic() || b == b'/') {
+                let limit = (i + 256).min(n);
+                let mut gt_pos = None;
+                for (j, &b) in bytes[i + 1..limit].iter().enumerate() {
+                    if b == b'>' {
+                        gt_pos = Some(i + 1 + j);
+                        break;
+                    }
+                    if b == b'<' {
+                        break;
+                    }
+                }
+                if let Some(tag_end) = gt_pos {
+                    let tag_inner = &raw[i + 1..tag_end];
+                    // Block/break tags become newlines so adjacent commands don't fuse together.
+                    let tag_name = tag_inner
+                        .trim_start_matches('/')
+                        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if matches!(tag_name.as_str(), "br" | "p" | "div" | "li" | "tr") {
+                        stripped.push('\n');
+                    }
+                    i = tag_end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        stripped.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Pass 2: decode named and numeric HTML character references in one linear pass.
+    decode_html_entities(&stripped)
+}
+
+fn decode_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'&' {
+            let max_end = (i + 12).min(n);
+            if let Some(semi_rel) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
+                let entity = &s[i + 1..i + 1 + semi_rel];
+                let decoded = if let Some(hex) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                {
+                    u32::from_str_radix(hex, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                } else if let Some(dec) = entity.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else {
+                    match entity {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "nbsp" => Some(' '),
+                        _ => None,
+                    }
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += semi_rel + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Insertion-ordered set of snippets with constant-time duplicate checks.
@@ -1161,6 +1504,7 @@ fn line_looks_like_command(line: &str) -> bool {
         || l.starts_with("curl ")
         || l.starts_with("wget ")
         || l.starts_with("mshta ")
+        || l.starts_with("msiexec")
         || l.starts_with("certutil ")
         || l.starts_with("bitsadmin ")
         || l.starts_with("regsvr32 ")
@@ -1170,6 +1514,19 @@ fn line_looks_like_command(line: &str) -> bool {
         || l.starts_with("osascript ")
         || l.starts_with("cmd ")
         || l.starts_with("echo ")
+        || l.starts_with("sudo ")
+        || l.starts_with("doas ")
+        || ((l.starts_with("bash ")
+            || l.starts_with("sh ")
+            || l.starts_with("zsh ")
+            || l.starts_with("python ")
+            || l.starts_with("python3 "))
+            && (l.contains(" -c")
+                || l.contains("<(")
+                || l.contains("curl")
+                || l.contains("wget")
+                || l.contains("exec(")
+                || l.contains("http")))
         || l.contains("iex (")
         || l.contains("iex(")
         || l.contains("invoke-expression")
@@ -1183,10 +1540,12 @@ fn line_looks_like_command(line: &str) -> bool {
         || l.contains("downloadfile")
         || l.contains("add-mppreference")
         || l.contains("mshta ")
+        || l.contains("msiexec ")
         || l.contains("certutil ")
         || l.contains("| sh")
         || l.contains("| bash")
         || l.contains("| zsh")
+        || l.contains("|& ")
         || l.contains("| iex")
         || l.contains("-encodedcommand")
         || l.contains("-enc ")

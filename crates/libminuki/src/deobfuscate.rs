@@ -336,6 +336,12 @@ fn strip_posix_backslashes(input: &str, signals: &mut Vec<ObfuscationKind>) -> S
         let lower = cleaned.to_ascii_lowercase();
         let bs_count = token.bytes().filter(|&b| b == b'\\').count();
         let is_known_kw = POSIX_OBFUSCATED_KEYWORDS.contains(&lower.as_str());
+        // A single leading backslash (`\curl`, `\wget`) is standard POSIX alias-bypass syntax
+        // (e.g. official RVM installer), not obfuscation. Strip it cleanly without flagging.
+        if bs_count == 1 && token.starts_with('\\') && is_known_kw {
+            out.push_str(&cleaned);
+            continue;
+        }
         // Check for dense single-char escaping like `c\u\r\l` or `\s\h`
         let is_dense_escape = bs_count >= 2 && cleaned.len() <= bs_count * 2 + 2 && cleaned.chars().all(|c| c.is_ascii_alphanumeric());
 
