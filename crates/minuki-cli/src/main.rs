@@ -274,6 +274,18 @@ fn main() -> ExitCode {
                         print_github_outcome(&outcome);
                     }
 
+                    if let Some(exec) = outcome
+                        .execution
+                        .as_ref()
+                        .filter(|e| e.content_moderation_failed())
+                    {
+                        eprintln!(
+                            "minuki: content moderation failed ({})",
+                            exec.content_status
+                        );
+                        return ExitCode::from(1);
+                    }
+
                     if fail_on_detect
                         && outcome
                             .plan

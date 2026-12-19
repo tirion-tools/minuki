@@ -27,9 +27,9 @@ inputs:
     required: false
     default: "tirion-tools/minuki"
   version:
-    description: "Release tag to download (e.g. v0.1.0) or 'latest'; falls back to building from action source"
+    description: "Release tag to download (defaults to this action's pinned release tag); falls back to building from action source"
     required: false
-    default: "latest"
+    default: "v0.3.0"
 
 outputs:
   severity:
@@ -69,6 +69,7 @@ runs:
         BIN_PATH="${BIN_DIR}/minuki"
 
         if [ "$VERSION" = "latest" ]; then
+          echo "::warning::minuki action 'version: latest' floats across releases; pin a tag such as v0.3.0 for supply-chain reproducibility." >&2
           BASE_URL="https://github.com/${RELEASE_REPO}/releases/latest/download"
         else
           BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${VERSION}"

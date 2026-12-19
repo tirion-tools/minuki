@@ -99,6 +99,16 @@ pub struct ExecutionLog {
     pub warnings: Vec<String>,
 }
 
+impl ExecutionLog {
+    /// Returns true when a planned content moderation action (delete, minimize, close/lock)
+    /// could not be executed, so the job fails loudly instead of reporting green.
+    pub fn content_moderation_failed(&self) -> bool {
+        !self.dry_run
+            && (self.content_status.starts_with("failed:")
+                || self.content_status == "missing_token")
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GithubCheckOutcome {
     pub skipped: bool,

@@ -23,6 +23,10 @@ struct MockGitHubServer {
 
 impl MockGitHubServer {
     fn start(block_status_code: u16) -> Self {
+        Self::start_with_status(None, block_status_code)
+    }
+
+    fn start_with_status(content_status_override: Option<u16>, block_status_code: u16) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -83,6 +87,8 @@ impl MockGitHubServer {
                                 block_status_code,
                                 if block_status_code == 204 { "" } else { r#"{"message":"forbidden"}"# },
                             )
+                        } else if let Some(code) = content_status_override {
+                            (code, r#"{"message":"Resource not accessible by integration"}"#)
                         } else if path == "/graphql" {
                             (200, r#"{"data":{"minimizeComment":{"minimizedComment":{"isMinimized":true}}}}"#)
                         } else if method == "DELETE" {
@@ -533,4 +539,40 @@ fn malicious_discussion_created_closes_locks_and_blocks_user() {
     let summary = std::fs::read_to_string(&summary_file).expect("summary written");
     assert!(summary.contains("````text\n"), "expected 4-backtick fence in summary: {summary}");
     let _ = std::fs::remove_file(&summary_file);
+}
+
+#[test]
+fn failed_content_moderation_exits_nonzero() {
+    let server = MockGitHubServer::start_with_status(Some(403), 403);
+
+    let out = minuki_cmd()
+        .args([
+            "github-check",
+            "--event-name",
+            "issue_comment",
+            "--event-path",
+            fixture_path("issue7_clickfix_bot.json").to_str().unwrap(),
+            "--token",
+            "ghs_readonly_token",
+            "--no-block",
+            "--api-base",
+            &server.base_url,
+            "--json",
+        ])
+        .output()
+        .expect("run minuki");
+
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit when comment delete and fallback minimize both fail"
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        parsed["execution"]["content_status"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("failed:")
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("content moderation failed"), "stderr={stderr}");
 }
