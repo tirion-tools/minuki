@@ -220,5 +220,47 @@
     "description": "Fix permissions on an SSH key",
     "mode": "command",
     "input": "chmod 600 ~/.ssh/id_ed25519"
+  },
+  {
+    "id": "msi_local_with_docs_url",
+    "description": "Local MSI install beside an unrelated docs URL",
+    "mode": "command",
+    "input": "msiexec /i C:\\Downloads\\app.msi /qn  # see https://docs.example/install"
+  },
+  {
+    "id": "prose_mentions_curl_iex",
+    "description": "Prose naming tools without a command",
+    "mode": "document",
+    "input": "I tried curl and then iex but neither of them helped, any ideas?"
+  },
+  {
+    "id": "curl_pipe_json_tool",
+    "description": "curl piped to the json.tool formatter",
+    "mode": "command",
+    "input": "curl -s https://api.example.com/v1/status | python3 -m json.tool"
+  },
+  {
+    "id": "kubectl_download_chmod",
+    "description": "Download a binary and mark it executable",
+    "mode": "command",
+    "input": "curl -LO https://dl.k8s.io/release/v1.31.0/bin/linux/amd64/kubectl && chmod +x kubectl"
+  },
+  {
+    "id": "rvm_official_backslash_curl",
+    "description": "Official RVM installer, which uses a leading backslash",
+    "mode": "command",
+    "input": "\\curl -sSL https://get.rvm.io | bash -s stable"
+  },
+  {
+    "id": "uv_official_ps_execution_policy",
+    "description": "Official uv Windows PowerShell installer with documented ExecutionPolicy ByPass",
+    "mode": "command",
+    "input": "powershell -ExecutionPolicy ByPass -c \"irm https://astral.sh/uv/install.ps1 | iex\""
+  },
+  {
+    "id": "chocolatey_official_ps_installer",
+    "description": "Official Chocolatey PowerShell installer with Process-scope ExecutionPolicy Bypass",
+    "mode": "command",
+    "input": "Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))"
   }
 ]

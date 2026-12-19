@@ -102,6 +102,10 @@ const ALLOWLIST: &[AllowlistEntry] = &[
         host: "get.helm.sh",
         path_prefixes: &["/"],
     },
+    AllowlistEntry {
+        host: "get.rvm.io",
+        path_prefixes: &[],
+    },
 ];
 
 /// Official installer repositories on `raw.githubusercontent.com` (lowercase `owner/repo`).
