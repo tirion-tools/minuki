@@ -65,7 +65,7 @@ jobs:
       (github.event_name == 'issues' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     steps:
       - name: Inspect and neutralize ClickFix / malware replies
-        uses: tirion-tools/minuki@v0.5.4
+        uses: tirion-tools/minuki@v0.5.5
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           dry-run: "true"
@@ -85,7 +85,7 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 | `block-user` | `"false"` | Opt-in automatic user/org blocking on `Critical` payloads from untrusted accounts. |
 | `dry-run` | `"false"` | Report planned actions in the job summary without calling moderation APIs. |
 | `deep-deobfuscate` | `"true"` | Run the bounded Airbus CERT `minusone` AST pass (PowerShell + JavaScript) on suspicious snippets. |
-| `version` | `v0.5.4` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
+| `version` | `v0.5.5` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
 
 ## Outputs
 

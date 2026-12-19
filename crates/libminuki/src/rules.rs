@@ -787,6 +787,7 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
     // `nc`/`ncat`/`netcat`/`socat` connecting to a non-local host and piped to a shell.
     if has_remote_dev_tcp(&lower) {
         sig.has_download = true;
+        sig.has_remote_non_url_download = true;
         push_hit(&mut sig.download_hits, "/dev/tcp");
         if lower.contains("| sh")
             || lower.contains("| bash")
@@ -799,10 +800,12 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
     }
     if has_remote_openssl_s_client(&lower) && detect_pipe_to_interpreter(&lower).is_some() {
         sig.has_download = true;
+        sig.has_remote_non_url_download = true;
         push_hit(&mut sig.download_hits, "openssl s_client");
     }
     if has_remote_netcat_shell(&lower) {
         sig.has_download = true;
+        sig.has_remote_non_url_download = true;
         sig.has_exec = true;
         push_hit(&mut sig.download_hits, "netcat/socat");
         push_hit(&mut sig.exec_hits, "socket shell");
