@@ -102,6 +102,8 @@ fn flush_rendered_line(line_buf: &mut String, snippets: &mut SnippetSet) {
         let cleaned = strip_markdown_line_prefix(sub.trim());
         if cleaned.len() >= 8 {
             push_command_line_or_labeled(cleaned, snippets);
+        } else if !snippets.ordered.is_empty() && is_short_exec_line(cleaned) {
+            snippets.push(cleaned);
         }
     }
     line_buf.clear();
@@ -194,15 +196,71 @@ fn extract_raw_command_lines(text: &str, snippets: &mut SnippetSet) {
             inside_fence = !inside_fence;
             continue;
         }
-        if inside_fence || t.len() < 8 {
+        if inside_fence || t.len() < 3 {
             continue;
         }
         let cleaned = strip_markdown_line_prefix(t);
-        if cleaned.len() < 8 {
-            continue;
+        if cleaned.len() >= 8 {
+            push_command_line_or_labeled(cleaned, snippets);
+        } else if !snippets.ordered.is_empty() && is_short_exec_line(cleaned) {
+            snippets.push(cleaned);
         }
-        push_command_line_or_labeled(cleaned, snippets);
     }
+}
+
+/// Recognizes short plain-text second-step execution lines (`bash a`, `sh a.sh`, `./a`,
+/// `.\a.exe`, `python3 a.py`, `source a`, `start a.exe`) so two-step commands written outside
+/// a code block are still handed to `CrossBlockTracker`.
+fn is_short_exec_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 3 || trimmed.len() > 160 {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let rest_count = parts.count();
+    if rest_count > 3 {
+        return false;
+    }
+    let low = first.to_ascii_lowercase();
+    if rest_count == 0 {
+        return low.starts_with("./")
+            || low.starts_with(".\\")
+            || low.starts_with("~/")
+            || low.ends_with(".exe")
+            || low.ends_with(".bat")
+            || low.ends_with(".cmd")
+            || low.ends_with(".ps1")
+            || low.ends_with(".vbs")
+            || low.ends_with(".msi");
+    }
+    let head = low.rsplit(['/', '\\']).next().unwrap_or(&low);
+    let head = head.strip_suffix(".exe").unwrap_or(head);
+    matches!(
+        head,
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "source"
+            | "."
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "php"
+            | "powershell"
+            | "pwsh"
+            | "start"
+            | "start-process"
+            | "open"
+            | "sudo"
+            | "doas"
+            | "chmod"
+    )
 }
 
 /// Insertion-ordered set of snippets with constant-time duplicate checks.
@@ -235,7 +293,9 @@ fn push_command_line_or_labeled(cleaned: &str, snippets: &mut SnippetSet) {
             }
         }
     }
-    if line_looks_like_command(cleaned) {
+    if line_looks_like_command(cleaned)
+        || (!snippets.ordered.is_empty() && is_short_exec_line(cleaned))
+    {
         snippets.push(cleaned);
     }
 }

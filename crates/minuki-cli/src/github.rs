@@ -38,6 +38,8 @@ pub struct GithubCheckOptions {
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
     IssueComment,
+    PullRequest,
+    PullRequestReview,
     PullRequestReviewComment,
     Discussion,
     DiscussionComment,
@@ -71,6 +73,7 @@ pub enum ContentAction {
     MinimizeSpam,
     DeleteComment,
     CloseAndLockIssue,
+    CloseAndLockPullRequest,
     CloseAndLockDiscussion,
 }
 
@@ -213,6 +216,74 @@ fn parse_github_event(event_name: &str, v: &Value) -> Result<Option<ParsedGithub
                 comment_id: comment["id"].as_u64(),
                 issue_number: v["issue"]["number"].as_u64(),
                 node_id: comment["node_id"].as_str().map(str::to_string),
+                created_at,
+                parent_created_at,
+                reply_latency_secs: latency,
+            }))
+        }
+        "pull_request" | "pull_request_target" => {
+            if !matches!(action.as_str(), "opened" | "edited") {
+                return Ok(None);
+            }
+            let pr = &v["pull_request"];
+            let title = pr["title"].as_str().unwrap_or("");
+            let body = pr["body"].as_str().unwrap_or("");
+            let combined = if title.is_empty() {
+                body.to_string()
+            } else {
+                format!("{title}\n\n{body}")
+            };
+
+            Ok(Some(ParsedGithubEvent {
+                event_kind: EventKind::PullRequest,
+                event_action: action,
+                repo_owner,
+                repo_name,
+                owner_is_org,
+                author_login: pr["user"]["login"].as_str().unwrap_or("").to_string(),
+                author_association: pr["author_association"]
+                    .as_str()
+                    .unwrap_or("NONE")
+                    .to_ascii_uppercase(),
+                body: combined,
+                html_url: pr["html_url"].as_str().unwrap_or("").to_string(),
+                comment_id: None,
+                issue_number: pr["number"].as_u64(),
+                node_id: pr["node_id"].as_str().map(str::to_string),
+                created_at: pr["created_at"].as_str().map(str::to_string),
+                parent_created_at: None,
+                reply_latency_secs: None,
+            }))
+        }
+        "pull_request_review" => {
+            if !matches!(action.as_str(), "submitted" | "edited") {
+                return Ok(None);
+            }
+            let review = &v["review"];
+            let body = review["body"].as_str().unwrap_or("");
+            if body.trim().is_empty() {
+                return Ok(None);
+            }
+            let created_at = review["submitted_at"].as_str().map(str::to_string);
+            let parent_created_at = v["pull_request"]["created_at"].as_str().map(str::to_string);
+            let latency = compute_latency(&parent_created_at, &created_at);
+
+            Ok(Some(ParsedGithubEvent {
+                event_kind: EventKind::PullRequestReview,
+                event_action: action,
+                repo_owner,
+                repo_name,
+                owner_is_org,
+                author_login: review["user"]["login"].as_str().unwrap_or("").to_string(),
+                author_association: review["author_association"]
+                    .as_str()
+                    .unwrap_or("NONE")
+                    .to_ascii_uppercase(),
+                body: body.to_string(),
+                html_url: review["html_url"].as_str().unwrap_or("").to_string(),
+                comment_id: review["id"].as_u64(),
+                issue_number: v["pull_request"]["number"].as_u64(),
+                node_id: review["node_id"].as_str().map(str::to_string),
                 created_at,
                 parent_created_at,
                 reply_latency_secs: latency,
@@ -416,7 +487,10 @@ fn evaluate_moderation_plan(
         Severity::Critical => {
             let content = match event.event_kind {
                 EventKind::Issue => ContentAction::CloseAndLockIssue,
+                EventKind::PullRequest => ContentAction::CloseAndLockPullRequest,
                 EventKind::Discussion => ContentAction::CloseAndLockDiscussion,
+                // GitHub has no REST delete endpoint for submitted PR review bodies, so minimize via GraphQL.
+                EventKind::PullRequestReview => ContentAction::MinimizeSpam,
                 EventKind::IssueComment
                 | EventKind::PullRequestReviewComment
                 | EventKind::DiscussionComment => match opts.critical_action {
@@ -444,6 +518,13 @@ fn evaluate_moderation_plan(
                         ContentAction::None
                     }
                 }
+                EventKind::PullRequest => {
+                    if untrusted {
+                        ContentAction::CloseAndLockPullRequest
+                    } else {
+                        ContentAction::None
+                    }
+                }
                 EventKind::Discussion => {
                     if untrusted {
                         ContentAction::CloseAndLockDiscussion
@@ -452,6 +533,7 @@ fn evaluate_moderation_plan(
                     }
                 }
                 EventKind::IssueComment
+                | EventKind::PullRequestReview
                 | EventKind::PullRequestReviewComment
                 | EventKind::DiscussionComment => ContentAction::MinimizeSpam,
             };
@@ -558,6 +640,19 @@ fn execute_moderation_plan(
                 Ok(msg) => msg,
                 Err(err) => {
                     warnings.push(format!("close/lock issue failed: {err}"));
+                    format!("failed: {err}")
+                }
+            },
+        },
+        ContentAction::CloseAndLockPullRequest => match &opts.token {
+            None => {
+                warnings.push("GITHUB_TOKEN missing; cannot close/lock pull request".to_string());
+                "missing_token".to_string()
+            }
+            Some(tok) => match api_close_and_lock_pull_request(&agent, opts, event, tok) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    warnings.push(format!("close/lock pull request failed: {err}"));
                     format!("failed: {err}")
                 }
             },
@@ -674,8 +769,11 @@ fn api_delete_comment(
             graphql_call(agent, &opts.graphql_url, token, &payload)?;
             Ok("deleted_discussion_comment".to_string())
         }
-        EventKind::Issue | EventKind::Discussion => {
-            Err("cannot delete an issue or discussion via comment endpoint".to_string())
+        EventKind::Issue
+        | EventKind::PullRequest
+        | EventKind::PullRequestReview
+        | EventKind::Discussion => {
+            Err("cannot delete an issue, pull request, review, or discussion via comment endpoint".to_string())
         }
     }
 }
@@ -747,6 +845,61 @@ fn api_close_and_lock_issue(
     }
 
     Ok("closed_and_locked_issue".to_string())
+}
+
+fn api_close_and_lock_pull_request(
+    agent: &ureq::Agent,
+    opts: &GithubCheckOptions,
+    event: &ParsedGithubEvent,
+    token: &str,
+) -> Result<String, String> {
+    let num = event
+        .issue_number
+        .ok_or_else(|| "missing pull_request.number".to_string())?;
+    let base = opts.api_base.trim_end_matches('/');
+
+    let patch_url = format!(
+        "{base}/repos/{}/{}/pulls/{num}",
+        event.repo_owner, event.repo_name
+    );
+    let close_body = serde_json::to_string(&json!({ "state": "closed" })).map_err(|e| e.to_string())?;
+    let resp = agent
+        .patch(&patch_url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("Content-Type", "application/json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", USER_AGENT)
+        .send(close_body)
+        .map_err(|e| e.to_string())?;
+    let pstatus = resp.status().as_u16();
+    if !(200..300).contains(&pstatus) {
+        return Err(format!("HTTP {pstatus} closing pull request #{num}"));
+    }
+
+    let lock_url = format!(
+        "{base}/repos/{}/{}/issues/{num}/lock",
+        event.repo_owner, event.repo_name
+    );
+    let lock_body =
+        serde_json::to_string(&json!({ "lock_reason": "spam" })).map_err(|e| e.to_string())?;
+    let lresp = agent
+        .put(&lock_url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("Content-Type", "application/json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", USER_AGENT)
+        .send(lock_body)
+        .map_err(|e| e.to_string())?;
+    let lstatus = lresp.status().as_u16();
+    if !(200..300).contains(&lstatus) {
+        return Err(format!(
+            "closed pull request #{num}, but lock returned HTTP {lstatus}"
+        ));
+    }
+
+    Ok("closed_and_locked_pull_request".to_string())
 }
 
 fn api_close_and_lock_discussion(
