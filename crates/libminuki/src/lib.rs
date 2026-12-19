@@ -12,11 +12,13 @@ mod credentials;
 mod deobfuscate;
 mod document;
 mod installer;
+mod prefilter;
 mod rules;
 mod types;
 mod unicode;
 mod urls;
 
+pub use prefilter::may_contain_command_lure;
 pub use types::{
     DEFAULT_MAX_DECODED_B64_BYTES, DEFAULT_MAX_EXPANDED_BYTES, DEFAULT_MAX_INPUT_BYTES,
     DEFAULT_MAX_ROUNDS, DOCUMENT_MAX_INPUT_BYTES, ExtractedUrl, Finding, HARD_MAX_INPUT_BYTES, InspectConfig,
