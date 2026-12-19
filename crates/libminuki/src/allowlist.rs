@@ -170,6 +170,9 @@ pub(crate) fn is_allowlisted_installer(scheme: &str, host_lower: &str, path: &st
     if host_lower == "raw.githubusercontent.com" {
         return is_allowlisted_github_raw(path);
     }
+    if matches!(host_lower, "deb.nodesource.com" | "rpm.nodesource.com") {
+        return is_nodesource_setup_path(path);
+    }
     ALLOWLIST.iter().any(|entry| {
         entry.host == host_lower
             && (entry.path_prefixes.is_empty()
@@ -221,6 +224,18 @@ fn is_version_tag(git_ref: &str) -> bool {
         && parts
             .iter()
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Official NodeSource setup scripts: `/setup_18.x`, `/setup_22.x`, `/setup_lts.x`, `/setup_current.x`.
+fn is_nodesource_setup_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/setup_") else {
+        return false;
+    };
+    let Some(ver) = rest.strip_suffix(".x") else {
+        return false;
+    };
+    matches!(ver, "lts" | "current")
+        || (!ver.is_empty() && ver.len() <= 3 && ver.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub(crate) fn is_webhook_sink(host_lower: &str, path_lower: &str) -> bool {

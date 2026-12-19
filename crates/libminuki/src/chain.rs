@@ -14,6 +14,99 @@ pub(crate) fn runs_downloaded_file(lower: &str) -> bool {
     tracker.scan(lower, 0)
 }
 
+/// Persistent cross-snippet filename tracker for document mode (e.g. code block 1 fetches `x.sh`,
+/// code block 2 executes `bash x.sh`).
+#[derive(Default)]
+pub(crate) struct CrossBlockTracker {
+    tracker: Tracker,
+}
+
+impl CrossBlockTracker {
+    /// Scan a lowercased snippet, recording any newly downloaded filenames and returning true if
+    /// it executes a filename downloaded in an earlier (or the current) snippet.
+    pub(crate) fn scan_snippet(&mut self, lower: &str) -> bool {
+        self.tracker.scan(lower, 0)
+    }
+
+    pub(crate) fn has_tracked_files(&self) -> bool {
+        !self.tracker.files.is_empty()
+    }
+}
+
+/// Returns download tool labels that actually appear in **command position** in `lower` (after
+/// skipping wrappers like `sudo`, `nohup`, `env`, `RUN`, or variable assignment `$r = ...`).
+/// Package-manager arguments like `apt-get install -y curl` do NOT match.
+pub(crate) fn command_download_hits(lower: &str) -> Vec<&'static str> {
+    let mut hits = Vec::new();
+    collect_command_downloads(lower, 0, &mut hits);
+    hits
+}
+
+fn collect_command_downloads(text: &str, depth: usize, hits: &mut Vec<&'static str>) {
+    if depth > MAX_NESTING {
+        return;
+    }
+    for cmd in split_commands(text) {
+        let mut tokens = &cmd.tokens[..];
+        if tokens.len() > 2 && tokens[1] == "=" {
+            tokens = &tokens[2..];
+        }
+        let tokens = &tokens[skip_wrappers(tokens).min(tokens.len())..];
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        if first.contains(char::is_whitespace) {
+            collect_command_downloads(first, depth + 1, hits);
+            continue;
+        }
+        let base = base_name(first);
+        let label = match base {
+            "curl" => Some("curl"),
+            "curl.exe" => Some("curl.exe"),
+            "wget" => Some("wget"),
+            "wget.exe" => Some("wget.exe"),
+            "irm" => Some("irm"),
+            "iwr" => Some("iwr"),
+            "invoke-restmethod" => Some("Invoke-RestMethod"),
+            "invoke-webrequest" => Some("Invoke-WebRequest"),
+            "start-bitstransfer" => Some("Start-BitsTransfer"),
+            _ => None,
+        };
+        if let Some(lbl) = label {
+            if !hits.contains(&lbl) {
+                hits.push(lbl);
+            }
+            continue;
+        }
+        // Recurse into inline shell/PowerShell/osascript command strings (`powershell -c "irm ..."`,
+        // `bash -c "$(curl ...)"`, `cmd /c curl ...`, `osascript -e 'do shell script "curl ..."'`).
+        let head = base.strip_suffix(".exe").unwrap_or(base);
+        let args = &tokens[1..];
+        if matches!(head, "iex" | "invoke-expression" | "eval") && !args.is_empty() {
+            collect_command_downloads(&args.join(" "), depth + 1, hits);
+        } else if matches!(head, "sh" | "bash" | "zsh" | "dash" | "ksh" | "cmd" | "powershell" | "pwsh") {
+            let code_at = args.iter().position(|a| {
+                matches!(a.as_str(), "/c" | "/k" | "/r" | "-command" | "-c")
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.len() <= 5
+                        && a.ends_with('c'))
+            });
+            if let Some(at) = code_at {
+                collect_command_downloads(&args[at + 1..].join(" "), depth + 1, hits);
+            }
+        } else if head == "osascript" {
+            if let Some(at) = args.iter().position(|a| a == "-e") {
+                collect_command_downloads(&args[at + 1..].join(" "), depth + 1, hits);
+            }
+        } else if head == "shell"
+            && args.first().map(String::as_str) == Some("script")
+        {
+            collect_command_downloads(&args[1..].join(" "), depth + 1, hits);
+        }
+    }
+}
+
 /// Base name of a command or file: `"/usr/bin/curl"` -> `curl`, `$env:temp\a.exe` -> `a.exe`.
 pub(crate) fn base_name(token: &str) -> &str {
     let token = token.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
@@ -51,12 +144,24 @@ pub(crate) fn is_python(base: &str) -> bool {
             .is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
 }
 
-/// Skips programs and keywords that only launch what follows (`sudo -u root`, `nohup`, `env A=b`,
-/// `then`) and returns the index of the command that really runs.
+/// Skips leading `KEY=VAL` env assignments and wrapper programs (`sudo -u root`, `nohup`,
+/// `env A=b`, `then`) and returns the index of the command that really runs.
 pub(crate) fn skip_wrappers<S: AsRef<str>>(tokens: &[S]) -> usize {
     let mut i = 0usize;
     while let Some(tok) = tokens.get(i) {
-        let value_flags: &[&str] = match base_name(tok.as_ref()) {
+        let raw = tok.as_ref();
+        // Leading POSIX inline env assignment: `https_proxy=host:80 curl ...`
+        if let Some((lhs, _)) = raw.split_once('=') {
+            if !lhs.is_empty()
+                && lhs
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                i += 1;
+                continue;
+            }
+        }
+        let value_flags: &[&str] = match base_name(raw) {
             "sudo" | "doas" => &[
                 "-u", "--user", "-g", "--group", "-p", "-C", "-c", "-h", "-r", "-t", "-U", "-D",
             ],
@@ -67,7 +172,8 @@ pub(crate) fn skip_wrappers<S: AsRef<str>>(tokens: &[S]) -> usize {
             "stdbuf" => &["-i", "-o", "-e"],
             "exec" => &["-a"],
             "nohup" | "command" | "builtin" | "time" | "setsid" | "busybox" | "toybox" | "call"
-            | "if" | "then" | "do" | "else" | "while" | "until" | "!" | "$" | ">" => &[],
+            | "conhost" | "conhost.exe" | "run" | "if" | "then" | "do" | "else" | "while"
+            | "until" | "!" | "$" | ">" => &[],
             _ => return i,
         };
         let wrapper = base_name(tok.as_ref());
@@ -101,10 +207,12 @@ struct Tracker {
 impl Tracker {
     fn scan(&mut self, text: &str, depth: usize) -> bool {
         let mut from_download = false;
+        let mut from_tracked_file = false;
         let mut previous_head = String::new();
 
         for cmd in split_commands(text) {
             let carries_download = cmd.piped && from_download;
+            let carries_tracked_file = cmd.piped && from_tracked_file;
             let mut tokens = &cmd.tokens[..];
             // `$r = iwr ...` and `r=...`
             if tokens.len() > 2 && tokens[1] == "=" {
@@ -119,7 +227,21 @@ impl Tracker {
             let head = base.strip_suffix(".exe").unwrap_or(base);
 
             let is_download = self.record_download(head, args);
+            let reads_tracked = matches!(
+                head,
+                "cat" | "type" | "get-content" | "gc" | "head" | "tail" | "more"
+            ) && args.iter().any(|a| self.is_tracked(a));
             from_download = is_download || carries_download;
+            from_tracked_file = reads_tracked || carries_tracked_file;
+
+            // `cat <downloaded_file> | bash` or `type <downloaded_file> | iex`
+            // (Direct `curl ... | interpreter` is handled by `detect_pipe_to_interpreter`.)
+            if carries_tracked_file
+                && (matches!(head, "iex" | "invoke-expression")
+                    || (is_interpreter(head) && !is_benign_python_pipe(head, args)))
+            {
+                return true;
+            }
 
             if from_download {
                 for target in redirect_targets(tokens, '>') {
@@ -332,6 +454,13 @@ impl Tracker {
         let name = base_name(path);
         self.files.contains(name) || (!self.files.is_empty() && name.contains('*'))
     }
+}
+
+/// Matches `python3 -m json.tool` / `python3 -m pprint` (only when `-m` comes immediately).
+fn is_benign_python_pipe(head: &str, args: &[String]) -> bool {
+    is_python(head)
+        && args.first().map(String::as_str) == Some("-m")
+        && matches!(args.get(1).map(String::as_str), Some("json.tool" | "pprint"))
 }
 
 /// Files that a launcher opens in a viewer rather than runs.
