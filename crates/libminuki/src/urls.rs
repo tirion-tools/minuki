@@ -28,6 +28,11 @@ const DOWNLOAD_COMMANDS: &[&str] = &[
     "regsvr32.exe",
     "msiexec",
     "msiexec.exe",
+    "finger",
+    "finger.exe",
+    "nslookup",
+    "nslookup.exe",
+    "resolve-dnsname",
 ];
 
 const NON_TLD_FILE_EXTENSIONS: &[&str] = &[
@@ -78,6 +83,9 @@ pub(crate) fn extract_urls(text: &str) -> Vec<ExtractedUrl> {
 
     // 2. Bare domains passed to download primitives (e.g., `irm ("syslog.example")` or `mshta drop.example/a`)
     extract_bare_download_targets(text, &mut results, &mut seen_norm);
+
+    // 3. Remote WebDAV / SMB UNC paths (e.g., `\\drop.example\dav\patch.exe` or `\\198.51.100.42@80\share\run.bat`)
+    extract_unc_targets(text, &mut results, &mut seen_norm);
 
     results
 }
@@ -194,6 +202,9 @@ fn extract_bare_download_targets(
                         | "--data"
                         | "-outfile"
                         | "-method"
+                        | "-type"
+                        | "-q"
+                        | "-querytype"
                 ) {
                     skip_next = true;
                 }
@@ -202,6 +213,20 @@ fn extract_bare_download_targets(
             if cand_lower.contains("://") {
                 // Already handled by explicit URL extractor
                 break;
+            }
+            // Handle `finger user@host` targets (CrashFix / NexShield)
+            if matches!(tok_lower.as_str(), "finger" | "finger.exe") {
+                if let Some((_, host_after_at)) = cand.split_once('@') {
+                    if looks_like_bare_host_or_url(host_after_at) {
+                        if let Some(item) = classify_url(host_after_at, Some("finger")) {
+                            if !seen_norm.contains(&item.normalized) {
+                                seen_norm.push(item.normalized.clone());
+                                results.push(item);
+                            }
+                        }
+                        break;
+                    }
+                }
             }
             if looks_like_bare_host_or_url(cand) {
                 if let Some(item) = classify_url(cand, Some("http")) {
@@ -214,6 +239,59 @@ fn extract_bare_download_targets(
             }
         }
     }
+}
+
+fn extract_unc_targets(
+    text: &str,
+    results: &mut Vec<ExtractedUrl>,
+    seen_norm: &mut Vec<String>,
+) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'\\' && bytes[i + 1] == b'\\' {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                let mut end = i + 2;
+                while end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !matches!(bytes[end], b'"' | b'\'' | b')' | b';' | b'|' | b'&')
+                {
+                    end += 1;
+                }
+                let unc = &text[i + 2..end];
+                if let Some((host_raw, share_rest)) = unc.split_once('\\') {
+                    if !share_rest.is_empty() {
+                        // WebDAV UNC supports `host@80` or `host@SSL@443`
+                        let host_clean = host_raw.split('@').next().unwrap_or(host_raw);
+                        if looks_like_bare_host_or_url(host_clean) && !is_private_unc_host(host_clean) {
+                            let target = format!("{}/{}", host_clean, share_rest.replace('\\', "/"));
+                            if let Some(item) = classify_url(&target, Some("smb")) {
+                                if !seen_norm.contains(&item.normalized) {
+                                    seen_norm.push(item.normalized.clone());
+                                    results.push(item);
+                                }
+                            }
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn is_private_unc_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".lan") || lower.ends_with(".internal") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return ip.is_private() || ip.is_loopback() || ip.is_link_local();
+    }
+    false
 }
 
 fn looks_like_bare_host_or_url(cand: &str) -> bool {

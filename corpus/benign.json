@@ -166,5 +166,29 @@
     "description": "Normal Russian GitHub comment (must not trigger homoglyph false positive)",
     "mode": "document",
     "input": "Привет! У меня проблема с установкой приложения на Windows 11. Подскажите, пожалуйста, какие логи приложить?"
+  },
+  {
+    "id": "benign_nslookup_txt_dns_debug",
+    "description": "Routine DNS TXT record lookup without execution",
+    "mode": "command",
+    "input": "nslookup -type=TXT _dmarc.tirion.tools"
+  },
+  {
+    "id": "benign_local_finger",
+    "description": "Local finger query without remote host or execution",
+    "mode": "command",
+    "input": "finger devuser"
+  },
+  {
+    "id": "benign_local_lan_unc_share",
+    "description": "Local corporate/LAN UNC path without external host",
+    "mode": "command",
+    "input": "dir \\\\fileserver\\builds\\logs"
+  },
+  {
+    "id": "benign_macos_osascript_notification",
+    "description": "Benign macOS osascript build notification without download",
+    "mode": "command",
+    "input": "osascript -e 'display notification \"Build complete\" with title \"Cargo\"'"
   }
 ]
