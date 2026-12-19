@@ -122,16 +122,15 @@ fn extract_explicit_urls(
     }
 }
 
+/// Finds the next `https://`, `http://` or `ftp://` in one forward pass. (Searching for each scheme
+/// separately rescans the whole input per URL whenever one of them is absent.)
 fn find_next_scheme(lower: &str) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize)> = None;
-    for (pat, len) in [("https://", 8usize), ("http://", 7), ("ftp://", 6)] {
-        if let Some(idx) = lower.find(pat) {
-            if best.is_none_or(|(b, _)| idx < b) {
-                best = Some((idx, len));
-            }
-        }
-    }
-    best
+    lower.match_indices("://").find_map(|(sep, _)| {
+        ["https", "http", "ftp"]
+            .iter()
+            .find(|scheme| lower[..sep].ends_with(*scheme))
+            .map(|scheme| (sep - scheme.len(), scheme.len() + 3))
+    })
 }
 
 fn extract_bare_download_targets(
@@ -371,7 +370,15 @@ fn classify_url(raw: &str, default_scheme: Option<&str>) -> Option<ExtractedUrl>
     };
 
     let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || (!host.contains('.') && host != "localhost" && !host.contains(':')) {
+    // With an explicit scheme, a dotless host (`3232235777`, `0x7f000001`, `$h`, `intranet`) is
+    // still a real target. Dropping it would leave only the allowlisted URLs visible.
+    let explicit_scheme = raw.contains("://");
+    if host.is_empty()
+        || (!explicit_scheme
+            && !host.contains('.')
+            && host != "localhost"
+            && !host.contains(':'))
+    {
         return None;
     }
 
@@ -407,13 +414,16 @@ fn is_raw_ip(host: &str) -> bool {
         return true;
     }
     // Decimal/hex encoded IPv4 (e.g., `http://3232235777` or `0x7f000001`)
+    if host.parse::<u32>().is_ok() {
+        return true;
+    }
     if host.starts_with("0x") && u32::from_str_radix(&host[2..], 16).is_ok() {
         return true;
     }
     false
 }
 
-fn is_url_byte(b: u8) -> bool {
+pub(crate) fn is_url_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,

@@ -5,7 +5,7 @@
 struct AllowlistEntry {
     host: &'static str,
     /// Empty slice means any path on this dedicated installer host is allowed.
-    /// Non-empty slice requires the URL path to start with one of these prefixes.
+    /// Entries ending in `/` match as a directory prefix; all others must match exactly.
     path_prefixes: &'static [&'static str],
 }
 
@@ -60,7 +60,7 @@ const ALLOWLIST: &[AllowlistEntry] = &[
     },
     AllowlistEntry {
         host: "bun.sh",
-        path_prefixes: &["/install"],
+        path_prefixes: &["/install", "/install.ps1"],
     },
     AllowlistEntry {
         host: "astral.sh",
@@ -102,18 +102,17 @@ const ALLOWLIST: &[AllowlistEntry] = &[
         host: "get.helm.sh",
         path_prefixes: &["/"],
     },
-    // Multi-tenant raw host: ONLY exact official installer repositories
-    AllowlistEntry {
-        host: "raw.githubusercontent.com",
-        path_prefixes: &[
-            "/Homebrew/install/",
-            "/nvm-sh/nvm/",
-            "/creationix/nvm/",
-            "/ohmyzsh/ohmyzsh/",
-            "/rust-lang/rustup/",
-            "/helm/helm/",
-        ],
-    },
+];
+
+/// Official installer repositories on `raw.githubusercontent.com` (lowercase `owner/repo`).
+/// Matched together with a trusted ref: see `is_allowlisted_github_raw`.
+const ALLOWLISTED_GITHUB_REPOS: &[&str] = &[
+    "homebrew/install",
+    "nvm-sh/nvm",
+    "creationix/nvm",
+    "ohmyzsh/ohmyzsh",
+    "rust-lang/rustup",
+    "helm/helm",
 ];
 
 pub(crate) const URL_SHORTENERS: &[&str] = &[
@@ -160,17 +159,64 @@ pub(crate) fn is_allowlisted_installer(scheme: &str, host_lower: &str, path: &st
     if !scheme.eq_ignore_ascii_case("https") {
         return false;
     }
-    for entry in ALLOWLIST {
-        if entry.host == host_lower {
-            if entry.path_prefixes.is_empty() {
-                return true;
-            }
-            if entry.path_prefixes.iter().any(|p| path.starts_with(p)) {
-                return true;
-            }
-        }
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    if !is_canonical_path(path) {
+        return false;
     }
-    false
+    if host_lower == "raw.githubusercontent.com" {
+        return is_allowlisted_github_raw(path);
+    }
+    ALLOWLIST.iter().any(|entry| {
+        entry.host == host_lower
+            && (entry.path_prefixes.is_empty()
+                || entry.path_prefixes.iter().any(|p| {
+                    if p.ends_with('/') {
+                        path.starts_with(p)
+                    } else {
+                        path == *p
+                    }
+                }))
+    })
+}
+
+/// Clients resolve `.`/`..` segments before sending the request, and servers may decode `%2e`,
+/// so a path containing either cannot be compared with a prefix. No official installer uses them.
+fn is_canonical_path(path: &str) -> bool {
+    !path.contains(['%', '\\']) && !path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+/// GitHub serves commits from *any fork* through the parent repository's path, and pull requests
+/// through `refs/pull/N`. Only branches and release tags are controlled by the repository itself.
+fn is_allowlisted_github_raw(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let mut parts = lower.trim_start_matches('/').splitn(3, '/');
+    let (Some(owner), Some(repo), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if !ALLOWLISTED_GITHUB_REPOS.contains(&format!("{owner}/{repo}").as_str()) {
+        return false;
+    }
+    let (rest, branch_ok, tag_ok) = if let Some(r) = rest.strip_prefix("refs/heads/") {
+        (r, true, false)
+    } else if let Some(r) = rest.strip_prefix("refs/tags/") {
+        (r, false, true)
+    } else {
+        (rest, true, true)
+    };
+    let Some((git_ref, file)) = rest.split_once('/') else {
+        return false;
+    };
+    let is_branch = matches!(git_ref, "head" | "main" | "master");
+    !file.is_empty() && ((branch_ok && is_branch) || (tag_ok && is_version_tag(git_ref)))
+}
+
+/// `v0.40.1` or `1.28.0`. Requires dots, so a hex commit hash can never match.
+fn is_version_tag(git_ref: &str) -> bool {
+    let parts: Vec<&str> = git_ref.strip_prefix('v').unwrap_or(git_ref).split('.').collect();
+    (2..=4).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub(crate) fn is_webhook_sink(host_lower: &str, path_lower: &str) -> bool {

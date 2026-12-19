@@ -1,4 +1,8 @@
+use std::collections::HashSet;
+
+use crate::credentials::credential_access_hits;
 use crate::deobfuscate::deobfuscate;
+use crate::installer::is_plain_allowlisted_install;
 use crate::types::{
     ExtractedUrl, Finding, InspectConfig, ObfuscationKind, Report, RuleId, Severity,
     UrlClassification,
@@ -6,18 +10,29 @@ use crate::types::{
 use crate::unicode::normalize_unicode;
 use crate::urls::{defang_host, extract_urls};
 
-const MAX_SNIPPETS: usize = 32;
+/// Safety valve only: the input limit already bounds the work. Hitting it marks the report as
+/// truncated, so snippets are never skipped silently.
+const MAX_SNIPPETS: usize = 50_000;
 
 /// Primary entry point used by `libminuki::inspect` and `inspect_with_config`.
 pub(crate) fn run_inspection(input: &str, raw_cfg: &InspectConfig) -> Report {
     let cfg = raw_cfg.clamped();
     let norm = normalize_unicode(input, cfg.max_input_bytes);
 
-    if cfg.document_mode {
+    let mut report = if cfg.document_mode {
         run_document_inspection(&norm.text, norm.truncated, &norm.signals, &cfg)
     } else {
         run_command_inspection(&norm.text, norm.truncated, &norm.signals, &cfg, None)
+    };
+
+    // An uninspected tail is not a clean result: padding is the cheapest way to hide a payload.
+    if report.truncated && report.severity < Severity::Medium {
+        report.severity = Severity::Medium;
+        report.summary =
+            "Input was too large to inspect completely. Review it manually before trusting it."
+                .to_string();
     }
+    report
 }
 
 fn run_document_inspection(
@@ -41,10 +56,13 @@ fn run_document_inspection(
     let mut all_obf: Vec<ObfuscationKind> = unicode_signals.to_vec();
     let mut all_findings: Vec<Finding> = Vec::new();
     let mut max_rounds = 1usize;
+    let mut truncated = truncated || snippets.len() > MAX_SNIPPETS;
+    let mut seen_urls: HashSet<String> = HashSet::new();
 
     for snippet in snippets.into_iter().take(MAX_SNIPPETS) {
         let sub = run_command_inspection(&snippet, false, &[], cfg, r4_lure.clone());
         max_rounds = max_rounds.max(sub.rounds);
+        truncated |= sub.truncated;
 
         if sub.severity > worst_severity
             || (sub.severity == worst_severity && !sub.obfuscations.is_empty() && all_obf.is_empty())
@@ -58,7 +76,7 @@ fn run_document_inspection(
             }
         }
         for u in sub.extracted_urls {
-            if !all_urls.iter().any(|x| x.normalized == u.normalized) {
+            if seen_urls.insert(u.normalized.clone()) {
                 all_urls.push(u);
             }
         }
@@ -248,7 +266,8 @@ fn run_command_inspection(
             && !signals.has_evasion_flags
             && !signals.has_defender_tamper
             && !signals.has_credential_access
-            && lure_detail.is_none();
+            && lure_detail.is_none()
+            && is_plain_allowlisted_install(&analysis_corpus, &signals.download_hits);
 
         if !allowlisted_clean {
             let hosts = format_defanged_hosts(&extracted_urls);
@@ -363,7 +382,7 @@ fn run_command_inspection(
         obfuscations,
         findings,
         rounds: deob.rounds,
-        truncated,
+        truncated: truncated || deob.clamped,
     }
 }
 
@@ -683,28 +702,9 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
     }
 
     // --- R5: Browser credentials / crypto wallets / SSH-cloud keys ---
-    let mut cred_hits = 0usize;
-    for (pat, label) in [
-        ("login data", "browser Login Data"),
-        ("local state", "browser Local State"),
-        ("web data", "browser Web Data"),
-        ("logins.json", "Firefox logins.json"),
-        ("key4.db", "Firefox key4.db"),
-        ("wallet.dat", "crypto wallet.dat"),
-        ("exodus.wallet", "Exodus wallet"),
-        ("electrum/wallets", "Electrum wallet"),
-        ("metamask", "MetaMask wallet"),
-        (".aws/credentials", "AWS credentials"),
-        (".ssh/id_rsa", "SSH private key"),
-        (".ssh/id_ed25519", "SSH private key"),
-    ] {
-        if lower.contains(pat) {
-            cred_hits += 1;
-            push_hit(&mut sig.r5_hits, label);
-        }
-    }
-    if cred_hits >= 1 {
+    for label in credential_access_hits(&lower) {
         sig.has_credential_access = true;
+        push_hit(&mut sig.r5_hits, label);
     }
 
     // --- R5: Exfiltration / Webhook sinks ---
@@ -735,9 +735,13 @@ fn detect_pipe_to_interpreter(lower: &str) -> Option<&'static str> {
             search = &search[pipe_idx + 2..];
             continue;
         }
-        let mut tokens = after.split_whitespace();
+        // Stop at the next pipe: `|sh|tee` still runs `sh`, and rescanning the rest of the input
+        // for every pipe would be quadratic.
+        let stage = after.split('|').next().unwrap_or("");
+        let mut tokens = stage.split_whitespace();
         let Some(mut first) = tokens.next() else {
-            break;
+            search = &search[pipe_idx + 1..];
+            continue;
         };
         // Skip leading `sudo` / `doas` / `env` and their short flags (`sudo -E sh`, `env bash`)
         while matches!(first, "sudo" | "doas" | "env" | "/usr/bin/env") {
@@ -928,8 +932,11 @@ fn has_filefix_comment_padding(text: &str) -> bool {
 }
 
 /// Extract fenced code blocks, inline code spans, and command-looking lines from Markdown/prose.
+///
+/// Runs in linear time: this parses untrusted comments, and a slow comment would time out the
+/// moderation job that is supposed to remove it.
 fn extract_document_snippets(text: &str) -> Vec<String> {
-    let mut snippets = Vec::new();
+    let mut snippets = SnippetSet::default();
     let mut in_fence = false;
     let mut fence_buf = String::new();
 
@@ -938,8 +945,8 @@ fn extract_document_snippets(text: &str) -> Vec<String> {
         if trimmed.starts_with("```") {
             if in_fence {
                 let block = fence_buf.trim().to_string();
-                if !block.is_empty() && !snippets.contains(&block) {
-                    snippets.push(block);
+                if !block.is_empty() {
+                    snippets.push(&block);
                 }
                 fence_buf.clear();
                 in_fence = false;
@@ -955,61 +962,50 @@ fn extract_document_snippets(text: &str) -> Vec<String> {
     }
     if in_fence {
         let block = fence_buf.trim().to_string();
-        if !block.is_empty() && !snippets.contains(&block) {
-            snippets.push(block);
+        if !block.is_empty() {
+            snippets.push(&block);
         }
     }
 
     // Inline code spans (`...`) outside fenced blocks.
     // Only treat backticks bounded by non-alphanumeric characters as Markdown delimiters so
     // PowerShell intra-word backtick evasion (e.g. `i`e`x (i`r`m ...)`) is not fragmented.
-    let mut rest = text;
-    while let Some(start) = rest.find('`') {
-        if rest[start..].starts_with("```") {
-            let after_open = &rest[start + 3..];
-            if let Some(close) = after_open.find("```") {
-                rest = &after_open[close + 3..];
+    let closers = inline_span_closers(text);
+    let mut closer_idx = 0usize;
+    let mut pos = 0usize; // Everything before `pos` has been consumed.
+    while let Some(rel) = text[pos..].find('`') {
+        let start = pos + rel;
+        if text[start..].starts_with("```") {
+            let after_open = start + 3;
+            if let Some(close) = text[after_open..].find("```") {
+                pos = after_open + close + 3;
                 continue;
             } else {
                 break;
             }
         }
-        let prev_is_alnum = rest[..start]
+        let prev_is_alnum = text[pos..start]
             .chars()
             .next_back()
             .is_some_and(|c| c.is_ascii_alphanumeric());
         if prev_is_alnum {
-            rest = &rest[start + 1..];
+            pos = start + 1;
             continue;
         }
 
-        let after = &rest[start + 1..];
-        let mut search_pos = 0usize;
-        let mut matched_end = None;
-        while let Some(rel) = after[search_pos..].find('`') {
-            let candidate = search_pos + rel;
-            if after[..candidate].contains('\n') {
-                break;
-            }
-            let next_is_alnum = after[candidate + 1..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-            if !next_is_alnum {
-                matched_end = Some(candidate);
-                break;
-            }
-            search_pos = candidate + 1;
+        // `start` only moves forward, so `closer_idx` does too.
+        while closers.get(closer_idx).is_some_and(|c| c.at <= start) {
+            closer_idx += 1;
         }
-
-        if let Some(end) = matched_end {
-            let span = after[..end].trim();
-            if span.len() >= 6 && !snippets.iter().any(|s| s == span) {
-                snippets.push(span.to_string());
+        match closers.get(closer_idx) {
+            Some(closer) if closer.line_start <= start => {
+                let span = text[start + 1..closer.at].trim();
+                if span.len() >= 6 {
+                    snippets.push(span);
+                }
+                pos = closer.at + 1;
             }
-            rest = &after[end + 1..];
-        } else {
-            rest = after;
+            _ => pos = start + 1,
         }
     }
 
@@ -1044,13 +1040,49 @@ fn extract_document_snippets(text: &str) -> Vec<String> {
         };
 
         if let Some(cmd_line) = candidate {
-            if !snippets.iter().any(|s| s == cmd_line) {
-                snippets.push(cmd_line.to_string());
-            }
+            snippets.push(cmd_line);
         }
     }
 
-    snippets
+    snippets.ordered
+}
+
+/// Insertion-ordered set of snippets with constant-time duplicate checks.
+#[derive(Default)]
+struct SnippetSet {
+    ordered: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl SnippetSet {
+    fn push(&mut self, snippet: &str) {
+        if self.seen.insert(snippet.to_string()) {
+            self.ordered.push(snippet.to_string());
+        }
+    }
+}
+
+/// A backtick that can close an inline code span, and where its line begins.
+struct SpanCloser {
+    at: usize,
+    line_start: usize,
+}
+
+/// Every backtick not followed by an alphanumeric character, in order. Spans never cross lines.
+fn inline_span_closers(text: &str) -> Vec<SpanCloser> {
+    let bytes = text.as_bytes();
+    let mut line_start = 0usize;
+    let mut closers = Vec::new();
+    for (at, b) in bytes.iter().enumerate() {
+        match b {
+            b'\n' => line_start = at + 1,
+            b'`' if !bytes.get(at + 1).is_some_and(u8::is_ascii_alphanumeric) => {
+                closers.push(SpanCloser { at, line_start });
+            }
+            _ => {}
+        }
+    }
+    closers
 }
 
 /// Strip leading Markdown blockquotes (`>`), list markers (`-`, `*`, `+`, `1.`, `1)`),

@@ -190,5 +190,35 @@
     "description": "Benign macOS osascript build notification without download",
     "mode": "command",
     "input": "osascript -e 'display notification \"Build complete\" with title \"Cargo\"'"
+  },
+  {
+    "id": "msi_local_install",
+    "description": "Local MSI install, no URL",
+    "mode": "command",
+    "input": "msiexec /i C:\\Downloads\\app.msi /qn"
+  },
+  {
+    "id": "prose_local_state",
+    "description": "Ordinary UI bug report",
+    "mode": "document",
+    "input": "The component loses its local state after a re-render."
+  },
+  {
+    "id": "prose_web_data",
+    "description": "Ordinary scraper bug report",
+    "mode": "document",
+    "input": "The scraper returns stale web data after midnight."
+  },
+  {
+    "id": "prose_metamask",
+    "description": "Wallet extension bug report",
+    "mode": "document",
+    "input": "MetaMask does not connect on Firefox, popup never opens."
+  },
+  {
+    "id": "ssh_key_permissions",
+    "description": "Fix permissions on an SSH key",
+    "mode": "command",
+    "input": "chmod 600 ~/.ssh/id_ed25519"
   }
 ]
