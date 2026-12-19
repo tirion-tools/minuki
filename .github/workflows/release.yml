@@ -15,6 +15,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Check that the tag matches the crate and Action versions
+        run: |
+          set -euo pipefail
+          crate="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_NAME" != "$crate" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml ($crate)"
+            exit 1
+          fi
+          if ! grep -q "default: \"$GITHUB_REF_NAME\"" action.yml; then
+            echo "::error::action.yml does not default to $GITHUB_REF_NAME"
+            exit 1
+          fi
       - name: Run workspace tests (a failing tag must not publish)
         env:
           RUSTFLAGS: "-D warnings"
