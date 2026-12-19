@@ -7,7 +7,9 @@
 
 mod allowlist;
 mod base64;
+mod credentials;
 mod deobfuscate;
+mod installer;
 mod rules;
 mod types;
 mod unicode;
@@ -15,7 +17,7 @@ mod urls;
 
 pub use types::{
     DEFAULT_MAX_DECODED_B64_BYTES, DEFAULT_MAX_EXPANDED_BYTES, DEFAULT_MAX_INPUT_BYTES,
-    DEFAULT_MAX_ROUNDS, ExtractedUrl, Finding, HARD_MAX_INPUT_BYTES, InspectConfig,
+    DEFAULT_MAX_ROUNDS, DOCUMENT_MAX_INPUT_BYTES, ExtractedUrl, Finding, HARD_MAX_INPUT_BYTES, InspectConfig,
     ObfuscationKind, Report, RuleId, Severity, UrlClassification,
 };
 pub use urls::{defang_host, defang_url};

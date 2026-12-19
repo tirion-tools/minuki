@@ -84,7 +84,8 @@ fn truncation_on_oversized_input_is_safe_and_recorded() {
     let huge = "a".repeat(200_000);
     let report = inspect(&huge);
     assert!(report.truncated);
-    assert_eq!(report.severity, Severity::Info);
+    // The uninspected tail could hold anything, so this must not read as a clean result.
+    assert_eq!(report.severity, Severity::Medium);
 
     // Multi-byte UTF-8 boundary truncation must never panic
     let emoji = "🦀".repeat(50_000);

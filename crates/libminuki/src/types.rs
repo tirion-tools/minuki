@@ -5,8 +5,13 @@ use serde::{Deserialize, Serialize};
 
 /// Default maximum bytes accepted per inspection (64 KiB).
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 65_536;
-/// Hard ceiling for `InspectConfig::max_input_bytes` (256 KiB).
-pub const HARD_MAX_INPUT_BYTES: usize = 262_144;
+/// Default maximum bytes accepted in document mode (264 KiB).
+///
+/// A GitHub body may hold 65,536 characters of up to 4 UTF-8 bytes each (256 KiB), and the
+/// shield prepends the title. A smaller limit lets padding push a payload out of view.
+pub const DOCUMENT_MAX_INPUT_BYTES: usize = 270_336;
+/// Hard ceiling for `InspectConfig::max_input_bytes` and `max_expanded_bytes` (512 KiB).
+pub const HARD_MAX_INPUT_BYTES: usize = 524_288;
 /// Default maximum static deobfuscation rounds.
 pub const DEFAULT_MAX_ROUNDS: usize = 8;
 /// Default maximum decoded Base64 payload size (16 KiB).
@@ -190,6 +195,8 @@ impl InspectConfig {
     pub fn document() -> Self {
         Self {
             document_mode: true,
+            max_input_bytes: DOCUMENT_MAX_INPUT_BYTES,
+            max_expanded_bytes: 2 * DEFAULT_MAX_EXPANDED_BYTES + DEFAULT_MAX_INPUT_BYTES,
             ..Self::default()
         }
     }
@@ -199,7 +206,7 @@ impl InspectConfig {
             max_input_bytes: self.max_input_bytes.clamp(64, HARD_MAX_INPUT_BYTES),
             max_rounds: self.max_rounds.clamp(1, 16),
             max_decoded_b64_bytes: self.max_decoded_b64_bytes.clamp(64, 65_536),
-            max_expanded_bytes: self.max_expanded_bytes.clamp(256, 262_144),
+            max_expanded_bytes: self.max_expanded_bytes.clamp(256, HARD_MAX_INPUT_BYTES),
             document_mode: self.document_mode,
         }
     }
@@ -217,6 +224,8 @@ pub struct Report {
     pub obfuscations: Vec<ObfuscationKind>,
     pub findings: Vec<Finding>,
     pub rounds: usize,
+    /// True when part of the input was not inspected. Severity is then at least `Medium`,
+    /// because the uninspected part may hold a payload.
     pub truncated: bool,
 }
 

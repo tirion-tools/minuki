@@ -13,6 +13,8 @@ pub(crate) struct DeobfuscationResult {
     pub signals: Vec<ObfuscationKind>,
     pub rounds: usize,
     pub saw_ps_encoded_command: bool,
+    /// True when unfolding hit `max_expanded_bytes`, so the tail may have been cut off.
+    pub clamped: bool,
 }
 
 fn push_unique<T: PartialEq>(vec: &mut Vec<T>, val: T) {
@@ -27,6 +29,7 @@ pub(crate) fn deobfuscate(input: &str, cfg: &InspectConfig) -> DeobfuscationResu
     let mut decoded_payloads = Vec::new();
     let mut rounds = 0;
     let mut saw_ps_encoded_command = false;
+    let mut clamped = false;
 
     for _ in 0..cfg.max_rounds {
         let before = text.clone();
@@ -61,9 +64,10 @@ pub(crate) fn deobfuscate(input: &str, cfg: &InspectConfig) -> DeobfuscationResu
         text = next;
 
         if text.len() > cfg.max_expanded_bytes {
-            let (clamped, _) = truncate_utf8(&text, cfg.max_expanded_bytes);
-            text = clamped.to_string();
+            text = truncate_utf8(&text, cfg.max_expanded_bytes).0.to_string();
         }
+        // Passes clamp internally at a UTF-8 boundary, which drops at most 3 further bytes.
+        clamped |= text.len() + 3 >= cfg.max_expanded_bytes;
 
         if text == before {
             break;
@@ -76,6 +80,7 @@ pub(crate) fn deobfuscate(input: &str, cfg: &InspectConfig) -> DeobfuscationResu
         signals,
         rounds,
         saw_ps_encoded_command,
+        clamped,
     }
 }
 
