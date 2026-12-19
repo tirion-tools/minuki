@@ -39,5 +39,8 @@ jobs:
           # permission) so Critical malware bots are immediately blocked org-wide.
           # Without it, minuki still deletes the comment and logs a warning.
           block-token: ${{ secrets.MINUKI_BLOCK_TOKEN }}
-          critical-action: delete
-          block-user: "true"
+          # Trial run: report planned actions in the job summary without moderating anything.
+          # Once the reports look right, remove `dry-run`. Turn on deletion and blocking last.
+          dry-run: "true"
+          critical-action: minimize
+          block-user: "false"
