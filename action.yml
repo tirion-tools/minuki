@@ -38,7 +38,7 @@ inputs:
   version:
     description: "Release tag to download (defaults to this action's pinned release tag); falls back to building from action source"
     required: false
-    default: "v0.5.2"
+    default: "v0.5.3"
 
 outputs:
   severity:
@@ -78,7 +78,7 @@ runs:
         BIN_PATH="${BIN_DIR}/minuki"
 
         if [ "$VERSION" = "latest" ]; then
-          echo "::warning::minuki action 'version: latest' floats across releases; pin a tag such as v0.5.2 for supply-chain reproducibility." >&2
+          echo "::warning::minuki action 'version: latest' floats across releases; pin a tag such as v0.5.3 for supply-chain reproducibility." >&2
           BASE_URL="https://github.com/${RELEASE_REPO}/releases/latest/download"
         else
           BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${VERSION}"

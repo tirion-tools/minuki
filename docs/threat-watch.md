@@ -15,6 +15,7 @@ Copy-paste social-engineering lures (ClickFix, FileFix, CrashFix) and living-off
 | `LOLBAS-Project/LOLBAS` (`yml/OSBinaries`, `yml/OSScripts`) | Newly documented Windows living-off-the-land download/execution binaries |
 | `infosecB/LOOBins` (`LOOBins/`) | macOS living-off-the-land binaries and Gatekeeper bypass primitives |
 | `GTFOBins/GTFOBins.github.io` (`_gtfobins/`) | Linux living-off-the-land download and execution primitives |
+| `coreruleset/coreruleset` (`tests/regression/tests/REQUEST-932-APPLICATION-ATTACK-RCE`) | OWASP CRS Unix/Windows command-injection and shell WAF bypass regression tests |
 | `PaloAltoNetworks/Unit42-timely-threat-intel` | Active ClickFix, KongTuke, Lumma, StealC, and AMOS campaign notes |
 | `Threatray/threat-research` | Emerging infostealer loaders and YARA signatures |
 | RustSec / Dependabot | Dependency advisories for `libminuki` and `minuki-cli` (`libminuki` has zero network or C/FFI dependencies) |

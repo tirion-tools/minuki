@@ -2,6 +2,11 @@
 
 All notable changes to Minuki are documented here.
 
+## v0.5.3 — 2026-12-19
+
+- Closed 21 classic WAF / OWASP CRS 932 command-injection bypass expressions: POSIX `$IFS` / `${IFS}` separators, empty-variable (`$@`, `$*`, `$9`, `${x}`) and empty-command-substitution (`$()`, `` `` ``) token splits, mid-word backslash-newline continuations, Bash brace expansion (`{curl,-s,...}|{bash,}`), `xxd -r -p | sh` hex pipelines, here-string execution (`sh<<<$(curl ...)`), globbed binary paths (`/???/c?rl | /???/b?sh`), PowerShell `Get-Command` `?` wildcards, and non-local reverse-shell / interpreter one-liners (`php`/`perl`/`ruby` eval-fetch, `/dev/tcp`, `openssl s_client | sh`, `nc`/`ncat`/`socat | sh`, `aria2c`/`axel`/`lwp-download`).
+- Added WAF bypass regression cases to `scripts/release_validate.py` and added OWASP CRS `REQUEST-932-APPLICATION-ATTACK-RCE` to `scripts/threat_watch.py` and `docs/threat-watch.md`.
+
 ## v0.5.2 — 2026-12-19
 
 - Fixed document-mode Unicode obfuscation (`Homoglyph`, `BidiOverride`, `InvisibleUnicode`, `FullwidthAscii`) not upgrading untrusted `High` findings to `Critical` (`R1`), while keeping allowlisted official installers quiet.

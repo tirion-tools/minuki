@@ -79,6 +79,9 @@ fn download_tool_label(word: &str) -> Option<&'static str> {
         "curl.exe" => "curl.exe",
         "wget" => "wget",
         "wget.exe" => "wget.exe",
+        "aria2c" => "aria2c",
+        "axel" => "axel",
+        "lwp-download" => "lwp-download",
         "irm" => "irm",
         "iwr" => "iwr",
         "invoke-restmethod" => "Invoke-RestMethod",
@@ -407,7 +410,7 @@ impl Tracker {
     /// Records output files of a download command. Returns false if `head` is not one.
     fn record_download(&mut self, head: &str, args: &[String]) -> bool {
         match head {
-            "curl" | "wget" => {
+            "curl" | "wget" | "aria2c" | "axel" | "lwp-download" => {
                 let is_curl = head == "curl";
                 let (short, long) = if is_curl {
                     ('o', "--output")
