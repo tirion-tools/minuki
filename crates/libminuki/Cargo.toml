@@ -7,15 +7,21 @@ rust-version.workspace = true
 description = "Static command deobfuscator and ClickFix / download-and-execute detector"
 
 [features]
-default = []
+default = ["js"]
 serde = ["dep:serde"]
+js = ["dep:tree-sitter-javascript"]
 
 [dependencies]
 base64 = { workspace = true }
+flate2 = { workspace = true }
 html5gum = { workspace = true }
 psl = { workspace = true }
 pulldown-cmark = { workspace = true }
 serde = { workspace = true, optional = true }
+tree-sitter = { workspace = true }
+tree-sitter-bash = { workspace = true }
+tree-sitter-javascript = { workspace = true, optional = true }
+tree-sitter-powershell = { workspace = true }
 unicode-normalization = { workspace = true }
 unicode-security = { workspace = true }
 url = { workspace = true }
