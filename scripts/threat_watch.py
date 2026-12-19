@@ -93,7 +93,7 @@ def gh_request(
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         return exc.code, body
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         return 0, str(exc)
 
 
@@ -277,11 +277,23 @@ def main() -> int:
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not all_hits:
+        if warnings:
+            msg = (
+                f"[DEGRADED] Zero matching upstream commits found since {since}, "
+                f"but {len(warnings)} source(s) failed:"
+            )
+            print(msg, file=sys.stderr)
+            for w in warnings:
+                print(f"  ERROR: {w}", file=sys.stderr)
+            if summary_path:
+                with open(summary_path, "a", encoding="utf-8") as f:
+                    f.write(f"## Minuki Threat Watch\n\n{msg}\n\n")
+                    for w in warnings:
+                        f.write(f"- {w}\n")
+            return 1
+
         msg = f"[ALL CLEAR] Zero matching upstream threat-watch commits since {since}."
         print(msg)
-        if warnings:
-            for w in warnings:
-                print(f"  WARNING: {w}", file=sys.stderr)
         if summary_path:
             with open(summary_path, "a", encoding="utf-8") as f:
                 f.write(f"## Minuki Threat Watch\n\n{msg}\n")
@@ -300,6 +312,10 @@ def main() -> int:
             return 1
         result = post_digest_issue(args.repo, args.label, all_hits, args.lookback_days, warnings, token)
         print(f"Issue action: {result}")
+
+    if warnings:
+        print(f"ERROR: {len(warnings)} upstream source(s) failed during threat-watch run.", file=sys.stderr)
+        return 1
 
     return 0
 
