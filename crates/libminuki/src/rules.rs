@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::chain::{
-    CrossBlockTracker, base_name, command_download_hits, is_interpreter, is_python,
+    CrossBlockTracker, base_name, download_tool_hits, is_interpreter, is_python,
     runs_downloaded_file, skip_wrappers,
 };
 use crate::credentials::credential_access_hits;
@@ -506,9 +506,8 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
     let lower = text.to_ascii_lowercase();
 
     // --- Download primitives ---
-    // Require download CLIs (`curl`, `wget`, `irm`, `iwr`, `Start-BitsTransfer`) to appear in
-    // command position so package installs (`apt install curl`) or prose args do not count.
-    for label in command_download_hits(&lower) {
+    // Any mention counts unless the command only names the tool (`apt install curl`).
+    for label in download_tool_hits(&lower) {
         sig.has_download = true;
         push_hit(&mut sig.download_hits, label);
     }

@@ -33,77 +33,82 @@ impl CrossBlockTracker {
     }
 }
 
-/// Returns download tool labels that actually appear in **command position** in `lower` (after
-/// skipping wrappers like `sudo`, `nohup`, `env`, `RUN`, or variable assignment `$r = ...`).
-/// Package-manager arguments like `apt-get install -y curl` do NOT match.
-pub(crate) fn command_download_hits(lower: &str) -> Vec<&'static str> {
+/// Returns the download tools that `lower` runs or may run.
+///
+/// Any mention counts, however it is wrapped (`powershell -w hidden "irm ..."`, `wsl curl`,
+/// `PS C:\> iwr`), except as an argument of a command known not to run it, such as
+/// `apt install curl`. An unknown wrapper must never make a download invisible.
+pub(crate) fn download_tool_hits(lower: &str) -> Vec<&'static str> {
     let mut hits = Vec::new();
-    collect_command_downloads(lower, 0, &mut hits);
+    collect_download_tools(lower, 0, &mut hits);
     hits
 }
 
-fn collect_command_downloads(text: &str, depth: usize, hits: &mut Vec<&'static str>) {
-    if depth > MAX_NESTING {
-        return;
-    }
+fn collect_download_tools(text: &str, depth: usize, hits: &mut Vec<&'static str>) {
     for cmd in split_commands(text) {
-        let mut tokens = &cmd.tokens[..];
-        if tokens.len() > 2 && tokens[1] == "=" {
-            tokens = &tokens[2..];
-        }
-        let tokens = &tokens[skip_wrappers(tokens).min(tokens.len())..];
-        let Some(first) = tokens.first() else {
-            continue;
-        };
-        if first.contains(char::is_whitespace) {
-            collect_command_downloads(first, depth + 1, hits);
+        if names_tools_without_running_them(&cmd.tokens) {
             continue;
         }
-        let base = base_name(first);
-        let label = match base {
-            "curl" => Some("curl"),
-            "curl.exe" => Some("curl.exe"),
-            "wget" => Some("wget"),
-            "wget.exe" => Some("wget.exe"),
-            "irm" => Some("irm"),
-            "iwr" => Some("iwr"),
-            "invoke-restmethod" => Some("Invoke-RestMethod"),
-            "invoke-webrequest" => Some("Invoke-WebRequest"),
-            "start-bitstransfer" => Some("Start-BitsTransfer"),
-            _ => None,
-        };
-        if let Some(lbl) = label {
-            if !hits.contains(&lbl) {
-                hits.push(lbl);
+        for token in &cmd.tokens {
+            if depth < MAX_NESTING && token.contains(char::is_whitespace) {
+                collect_download_tools(nested_command(token), depth + 1, hits);
+                continue;
             }
-            continue;
+            for word in token.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))) {
+                if let Some(label) = download_tool_label(word) {
+                    if !hits.contains(&label) {
+                        hits.push(label);
+                    }
+                }
+            }
         }
-        // Recurse into inline shell/PowerShell/osascript command strings (`powershell -c "irm ..."`,
-        // `bash -c "$(curl ...)"`, `cmd /c curl ...`, `osascript -e 'do shell script "curl ..."'`).
-        let head = base.strip_suffix(".exe").unwrap_or(base);
-        let args = &tokens[1..];
-        if matches!(head, "iex" | "invoke-expression" | "eval") && !args.is_empty() {
-            collect_command_downloads(&args.join(" "), depth + 1, hits);
-        } else if matches!(head, "sh" | "bash" | "zsh" | "dash" | "ksh" | "cmd" | "powershell" | "pwsh") {
-            let code_at = args.iter().position(|a| {
-                matches!(a.as_str(), "/c" | "/k" | "/r" | "-command" | "-c")
-                    || (a.starts_with('-')
-                        && !a.starts_with("--")
-                        && a.len() <= 5
-                        && a.ends_with('c'))
-            });
-            if let Some(at) = code_at {
-                collect_command_downloads(&args[at + 1..].join(" "), depth + 1, hits);
-            }
-        } else if head == "osascript" {
-            if let Some(at) = args.iter().position(|a| a == "-e") {
-                collect_command_downloads(&args[at + 1..].join(" "), depth + 1, hits);
-            }
-        } else if head == "shell"
-            && args.first().map(String::as_str) == Some("script")
-        {
-            collect_command_downloads(&args[1..].join(" "), depth + 1, hits);
-        }
+    }
+}
+
+/// The command line held in a quoted argument. `cmd /c"..."` glues the switch to it.
+fn nested_command(token: &str) -> &str {
+    token
+        .strip_prefix("/c")
+        .or_else(|| token.strip_prefix("/k"))
+        .unwrap_or(token)
+}
+
+fn download_tool_label(word: &str) -> Option<&'static str> {
+    Some(match word.trim_end_matches('.') {
+        "curl" => "curl",
+        "curl.exe" => "curl.exe",
+        "wget" => "wget",
+        "wget.exe" => "wget.exe",
+        "irm" => "irm",
+        "iwr" => "iwr",
+        "invoke-restmethod" => "Invoke-RestMethod",
+        "invoke-webrequest" => "Invoke-WebRequest",
+        "start-bitstransfer" => "Start-BitsTransfer",
+        _ => return None,
+    })
+}
+
+/// Package managers and lookups that take tool names as arguments. Keep this list short: a command
+/// that can run its arguments must never be on it.
+fn names_tools_without_running_them(tokens: &[String]) -> bool {
+    let tokens = &tokens[skip_wrappers(tokens).min(tokens.len())..];
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    // A quoted argument can hold a whole command line, so only plain words qualify.
+    if tokens.iter().any(|t| t.contains(char::is_whitespace)) {
+        return false;
+    }
+    let verb = tokens.iter().skip(1).find(|t| !t.starts_with('-')).map(String::as_str);
+    match base_name(first) {
+        "apt" | "apt-get" | "aptitude" | "dnf" | "yum" | "zypper" | "brew" | "choco" | "winget"
+        | "scoop" | "port" | "snap" | "pkg" => matches!(
+            verb,
+            Some("install" | "reinstall" | "remove" | "upgrade" | "update" | "search" | "info" | "show" | "list")
+        ),
+        "apk" => matches!(verb, Some("add" | "del" | "info" | "search")),
+        "pacman" | "which" | "where" | "whereis" | "man" | "dpkg" | "rpm" => true,
+        _ => false,
     }
 }
 
@@ -213,6 +218,7 @@ impl Tracker {
         for cmd in split_commands(text) {
             let carries_download = cmd.piped && from_download;
             let carries_tracked_file = cmd.piped && from_tracked_file;
+            let only_names_tools = names_tools_without_running_them(&cmd.tokens);
             let mut tokens = &cmd.tokens[..];
             // `$r = iwr ...` and `r=...`
             if tokens.len() > 2 && tokens[1] == "=" {
@@ -226,7 +232,27 @@ impl Tracker {
             let base = base_name(first);
             let head = base.strip_suffix(".exe").unwrap_or(base);
 
-            let is_download = self.record_download(head, args);
+            // A quoted argument may itself be a command line: `powershell -w hidden "iwr ...; ./a"`.
+            if depth < MAX_NESTING {
+                for token in cmd.tokens.iter().filter(|t| t.contains(char::is_whitespace)) {
+                    if self.scan(nested_command(token), depth + 1) {
+                        return true;
+                    }
+                }
+            }
+
+            let mut is_download = self.record_download(head, args);
+            // `wsl curl -o a ...`, `powershell iwr ...`, `$x=iwr ...`: record the output file even
+            // when the wrapper is not one we know.
+            if !is_download && !only_names_tools {
+                let tool = tokens.iter().enumerate().find_map(|(i, t)| {
+                    let name = base_name(t.rsplit('=').next().unwrap_or(t));
+                    download_tool_label(name).map(|_| (i, name.trim_end_matches(".exe").to_string()))
+                });
+                if let Some((i, name)) = tool {
+                    is_download = self.record_download(&name, &tokens[i + 1..]);
+                }
+            }
             let reads_tracked = matches!(
                 head,
                 "cat" | "type" | "get-content" | "gc" | "head" | "tail" | "more"
@@ -508,6 +534,38 @@ struct Command {
     piped: bool,
 }
 
+/// Removes a copied shell prompt: `PS C:\> `, `C:\Users\me>`, `user@host:~$ `, `# `, `% `.
+/// A leading `# ` is a root prompt only if a pipeline or chain follows; otherwise it is a comment.
+fn strip_prompt(line: &str) -> &str {
+    let line = line.trim_start();
+    for marker in ["$ ", "% ", "> ", "\u{276f} ", "\u{279c} "] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            return rest;
+        }
+    }
+    if let Some(rest) = line.strip_prefix("# ") {
+        let is_command = rest.contains(['|', ';']) || rest.contains("&&");
+        return if is_command { rest } else { line };
+    }
+    let bytes = line.as_bytes();
+    let drive_at = if line.starts_with("ps ") { 3 } else { 0 };
+    let has_drive = bytes.get(drive_at).is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(drive_at + 1) == Some(&b':')
+        && bytes.get(drive_at + 2) == Some(&b'\\');
+    if has_drive {
+        if let Some((path, rest)) = line.split_once('>') {
+            if !path.contains(['"', '\'', '|', '&']) {
+                return rest;
+            }
+        }
+    }
+    let first_word = line.split(char::is_whitespace).next().unwrap_or("");
+    if first_word.contains('@') && first_word.ends_with(['$', '#', '%']) {
+        return &line[first_word.len()..];
+    }
+    line
+}
+
 /// Splits shell-like text into commands. Quoted separators do not split, quotes are removed,
 /// and backslashes stay literal because they are path separators on Windows.
 fn split_commands(text: &str) -> Vec<Command> {
@@ -515,6 +573,7 @@ fn split_commands(text: &str) -> Vec<Command> {
     let mut piped = false;
 
     for line in text.lines() {
+        let line = strip_prompt(line);
         let mut tokens: Vec<String> = Vec::new();
         let mut current = String::new();
         let mut quoted_empty = false;
