@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Minuki automated threat-watch scanner.
 
-Polls upstream Sigma, LOLBAS, LOOBins, and CTI GitHub repositories for recent
-commits related to ClickFix, FileFix, CrashFix, LOLBins, and copy-paste
-download-and-execute cradles.
+Polls upstream Sigma, LOLBAS, LOOBins, GTFOBins, OWASP CRS (932 RCE), and CTI
+GitHub repositories for recent commits related to ClickFix, FileFix, CrashFix,
+LOLBins, WAF shell bypasses, and copy-paste download-and-execute cradles.
 
 Zero third-party dependencies (Python 3 stdlib only). Quiet unless actionable.
 """
@@ -53,6 +53,12 @@ SOURCES: list[WatchSource] = [
     WatchSource("LOLBAS (OSScripts)", "LOLBAS-Project/LOLBAS", "yml/OSScripts", False),
     WatchSource("LOOBins (macOS)", "infosecB/LOOBins", "LOOBins", False),
     WatchSource("GTFOBins (Linux)", "GTFOBins/GTFOBins.github.io", "_gtfobins", False),
+    WatchSource(
+        "OWASP CRS (RCE 932)",
+        "coreruleset/coreruleset",
+        "tests/regression/tests/REQUEST-932-APPLICATION-ATTACK-RCE",
+        False,
+    ),
     WatchSource("Unit 42 Threat Intel", "PaloAltoNetworks/Unit42-timely-threat-intel", None, True),
     WatchSource("Threatray Research", "Threatray/threat-research", None, True),
 ]

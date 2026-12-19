@@ -695,12 +695,99 @@ fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
         push_hit(&mut sig.exec_hits, "[ScriptBlock]::Create");
     }
 
-    // PowerShell wildcard / alias evasion (`&(gcm *i*e*x*)`, `&(Get-Command *voke-Ex*)`, `&(gal *i*e*x*)`, `sal x iex`)
+    // PowerShell wildcard / alias evasion (`&(gcm *i*e*x*)`, `&(Get-Command i?m)`, `&(gal *i*e*x*)`, `sal x iex`)
     if has_ps_dynamic_exec_evasion(&lower) {
         sig.has_exec = true;
         sig.has_evasion_flags = true;
         sig.has_stealth_evasion = true;
         push_hit(&mut sig.exec_hits, "PowerShell dynamic command lookup");
+    }
+    if has_ps_dynamic_download_evasion(&lower) {
+        sig.has_download = true;
+        sig.has_evasion_flags = true;
+        sig.has_stealth_evasion = true;
+        push_hit(&mut sig.download_hits, "PowerShell wildcard download lookup");
+    }
+
+    // POSIX globbed binary path evasion (`/???/c?rl ... | /???/b?sh`, `/usr/bin/c??l ... | /bin/s?`)
+    let (glob_dl, glob_exec) = detect_globbed_command_evasion(&lower);
+    if glob_dl {
+        sig.has_download = true;
+        sig.has_evasion_flags = true;
+        sig.has_stealth_evasion = true;
+        push_hit(&mut sig.download_hits, "globbed downloader binary");
+    }
+    if glob_exec {
+        sig.has_exec = true;
+        sig.has_evasion_flags = true;
+        sig.has_stealth_evasion = true;
+        push_hit(&mut sig.exec_hits, "globbed shell binary");
+    }
+
+    // PHP / Perl / Ruby inline download-and-eval one-liners
+    if has_word(&lower, "php")
+        && lower.contains(" -r")
+        && lower.contains("eval(")
+        && (lower.contains("file_get_contents(")
+            || lower.contains("curl_exec(")
+            || lower.contains("fopen("))
+        && !urls.is_empty()
+    {
+        sig.has_download = true;
+        sig.has_exec = true;
+        push_hit(&mut sig.download_hits, "php remote fetch");
+        push_hit(&mut sig.exec_hits, "php eval");
+    }
+    if has_word(&lower, "perl")
+        && (lower.contains(" -e") || lower.contains(" -e\""))
+        && has_word(&lower, "eval")
+        && (lower.contains("lwp::simple")
+            || lower.contains("http::tiny")
+            || lower.contains("get("))
+        && !urls.is_empty()
+    {
+        sig.has_download = true;
+        sig.has_exec = true;
+        push_hit(&mut sig.download_hits, "perl remote fetch");
+        push_hit(&mut sig.exec_hits, "perl eval");
+    }
+    if has_word(&lower, "ruby")
+        && lower.contains(" -e")
+        && has_word(&lower, "eval")
+        && (lower.contains("open-uri")
+            || lower.contains("uri.open(")
+            || lower.contains("net::http"))
+        && !urls.is_empty()
+    {
+        sig.has_download = true;
+        sig.has_exec = true;
+        push_hit(&mut sig.download_hits, "ruby remote fetch");
+        push_hit(&mut sig.exec_hits, "ruby eval");
+    }
+
+    // Raw TCP/TLS socket cradles: `/dev/tcp/<host>/<port>`, `openssl s_client -connect ... | sh`,
+    // `nc`/`ncat`/`netcat`/`socat` connecting to a non-local host and piped to a shell.
+    if has_remote_dev_tcp(&lower) {
+        sig.has_download = true;
+        push_hit(&mut sig.download_hits, "/dev/tcp");
+        if lower.contains("| sh")
+            || lower.contains("| bash")
+            || lower.contains("0>&1")
+            || lower.contains("cat <&")
+        {
+            sig.has_exec = true;
+            push_hit(&mut sig.exec_hits, "raw socket shell");
+        }
+    }
+    if has_remote_openssl_s_client(&lower) && detect_pipe_to_interpreter(&lower).is_some() {
+        sig.has_download = true;
+        push_hit(&mut sig.download_hits, "openssl s_client");
+    }
+    if has_remote_netcat_shell(&lower) {
+        sig.has_download = true;
+        sig.has_exec = true;
+        push_hit(&mut sig.download_hits, "netcat/socat");
+        push_hit(&mut sig.exec_hits, "socket shell");
     }
 
     // Python inline code execution (`python3 -c "import requests; exec(...)"`). Requires `-c` or a
@@ -1073,7 +1160,37 @@ fn has_shell_eval_or_subshell(lower: &str) -> bool {
         || lower.contains("zsh -c"))
         && (lower.contains("$(") || lower.contains('`'));
     let has_eval = has_word(lower, "eval") && (lower.contains("$(") || lower.contains('`'));
-    has_c_exec || has_eval || runs_downloaded_process_substitution(lower)
+    has_c_exec
+        || has_eval
+        || runs_downloaded_process_substitution(lower)
+        || runs_downloaded_herestring(lower)
+}
+
+/// `sh<<<$(curl ...)`, `bash<<<"$(curl ...)"`, `zsh <<< $(wget ...)`.
+fn runs_downloaded_herestring(lower: &str) -> bool {
+    if !lower.contains("<<<") || !(lower.contains("$(") || lower.contains('`')) {
+        return false;
+    }
+    for (at, _) in lower.match_indices("<<<") {
+        let before = lower[..at].trim_end();
+        let cmd_start = before
+            .rfind(['\n', ';', '|', '&', '('])
+            .map_or(0, |p| p + 1);
+        let tokens: Vec<&str> = before[cmd_start..]
+            .split_whitespace()
+            .take(MAX_STAGE_TOKENS)
+            .collect();
+        let runs_it = tokens
+            .get(skip_wrappers(&tokens))
+            .is_some_and(|head| is_interpreter(base_name(head)));
+        if runs_it {
+            let after = lower[at + 3..].trim_start().trim_start_matches(['"', '\'']);
+            if after.starts_with("$(") || after.starts_with('`') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Returns true when a pipeline stage is strictly a local file reader (`cat foo.sh`, `type a.ps1`)
@@ -1302,17 +1419,204 @@ fn detect_clickfix_lure(text: &str) -> Option<String> {
 }
 
 fn has_ps_dynamic_exec_evasion(lower: &str) -> bool {
-    let wildcard_lookup = (lower.contains("gcm ")
+    let has_lookup = lower.contains("gcm ")
         || lower.contains("get-command ")
         || lower.contains("gal ")
-        || lower.contains("get-alias "))
+        || lower.contains("get-alias ");
+    let wildcard_lookup = has_lookup
         && (lower.contains("*i*e*x")
             || lower.contains("*voke-ex")
             || lower.contains("*nvoke-e")
-            || lower.contains("*e*x*p*"));
+            || lower.contains("*e*x*p*")
+            || ps_lookup_matches_wildcard(lower, &["iex", "invoke-expression"]));
     let alias_remap = (has_word(lower, "sal") || lower.contains("set-alias"))
         && (has_word(lower, "iex") || lower.contains("invoke-expression"));
     wildcard_lookup || alias_remap
+}
+
+fn has_ps_dynamic_download_evasion(lower: &str) -> bool {
+    let has_lookup = lower.contains("gcm ")
+        || lower.contains("get-command ")
+        || lower.contains("gal ")
+        || lower.contains("get-alias ");
+    has_lookup
+        && ps_lookup_matches_wildcard(
+            lower,
+            &["irm", "iwr", "invoke-restmethod", "invoke-webrequest"],
+        )
+}
+
+fn ps_lookup_matches_wildcard(lower: &str, targets: &[&str]) -> bool {
+    for kw in ["get-command ", "gcm ", "get-alias ", "gal "] {
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find(kw) {
+            let after = lower[pos + rel + kw.len()..].trim_start();
+            let tok = after
+                .split(|c: char| c.is_whitespace() || matches!(c, ')' | ';' | '|' | '\'' | '"'))
+                .find(|t| !t.is_empty())
+                .unwrap_or("");
+            if tok.contains(['*', '?'])
+                && tok.bytes().any(|b| b.is_ascii_alphabetic())
+                && targets.iter().any(|t| glob_matches(tok, t))
+            {
+                return true;
+            }
+            pos += rel + kw.len();
+        }
+    }
+    false
+}
+
+/// Detects globbed Unix binary paths such as `/???/c?rl ... | /???/b?sh` or `/usr/bin/c??l | /bin/s?`.
+fn detect_globbed_command_evasion(lower: &str) -> (bool, bool) {
+    if !lower.contains('/') || !lower.contains(['?', '*']) {
+        return (false, false);
+    }
+    const DL_TARGETS: &[&str] = &["curl", "wget", "aria2c"];
+    const EXEC_TARGETS: &[&str] = &["sh", "bash", "zsh", "dash", "python", "python3", "perl", "ruby", "php"];
+    const DIR_TARGETS: &[&str] = &["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin"];
+
+    let mut has_dl = false;
+    let mut has_exec = false;
+    for tok in lower.split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&' | '(' | ')' | '\'' | '"')) {
+        if !tok.starts_with('/') || !tok.contains(['?', '*']) {
+            continue;
+        }
+        let Some((dir, base)) = tok.rsplit_once('/') else {
+            continue;
+        };
+        if base.is_empty()
+            || !base.contains(['?', '*'])
+            || !base.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        let dir_ok = DIR_TARGETS.iter().any(|d| glob_matches(dir, d));
+        if !dir_ok {
+            continue;
+        }
+        if DL_TARGETS.iter().any(|t| glob_matches(base, t)) {
+            has_dl = true;
+        }
+        if EXEC_TARGETS.iter().any(|t| glob_matches(base, t)) {
+            has_exec = true;
+        }
+    }
+    (has_dl, has_exec)
+}
+
+/// Bounded linear-time wildcard matcher (`?` = 1 byte, `*` = 0+ bytes) for short ASCII tokens.
+fn glob_matches(pat: &str, text: &str) -> bool {
+    let p = pat.as_bytes();
+    let t = text.as_bytes();
+    if p.len() > 64 || t.len() > 64 {
+        return false;
+    }
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn is_local_socket_host(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']', '"', '\'']).to_ascii_lowercase();
+    h.is_empty()
+        || h == "localhost"
+        || h == "::1"
+        || h.starts_with("127.")
+        || h.starts_with("10.")
+        || h.starts_with("192.168.")
+        || h.ends_with(".local")
+}
+
+fn has_remote_dev_tcp(lower: &str) -> bool {
+    for prefix in ["/dev/tcp/", "/dev/udp/"] {
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find(prefix) {
+            let after = &lower[pos + rel + prefix.len()..];
+            if let Some((host, rest)) = after.split_once('/') {
+                let port = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+                if !port.is_empty() && !is_local_socket_host(host) {
+                    return true;
+                }
+            }
+            pos += rel + prefix.len();
+        }
+    }
+    false
+}
+
+fn has_remote_openssl_s_client(lower: &str) -> bool {
+    if !lower.contains("openssl") || !lower.contains("s_client") {
+        return false;
+    }
+    let Some(at) = lower.find("-connect") else {
+        return false;
+    };
+    let after = lower[at + "-connect".len()..].trim_start();
+    let target = after
+        .split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '\'' | '"'))
+        .next()
+        .unwrap_or("");
+    let host = target.rsplit_once(':').map_or(target, |(h, _)| h);
+    !is_local_socket_host(host)
+}
+
+fn has_remote_netcat_shell(lower: &str) -> bool {
+    let has_nc = has_word(lower, "nc")
+        || has_word(lower, "ncat")
+        || has_word(lower, "netcat")
+        || has_word(lower, "socat");
+    if !has_nc {
+        return false;
+    }
+    let pipes_to_shell = detect_pipe_to_interpreter(lower).is_some()
+        || lower.contains(" -e /bin/sh")
+        || lower.contains(" -e /bin/bash")
+        || lower.contains(" -e sh")
+        || lower.contains(" -e bash")
+        || lower.contains("exec:/bin/sh")
+        || lower.contains("exec:/bin/bash");
+    if !pipes_to_shell {
+        return false;
+    }
+    // Check that at least one non-local host/IP argument appears on the nc/socat command
+    for tok in lower.split_whitespace() {
+        let t = tok.trim_matches(['"', '\'', ';', '|']);
+        if t.starts_with('-')
+            || matches!(t, "nc" | "ncat" | "netcat" | "socat" | "sh" | "bash" | "zsh")
+            || t.starts_with('/')
+        {
+            continue;
+        }
+        let host = t
+            .strip_prefix("tcp:")
+            .or_else(|| t.strip_prefix("tcp4:"))
+            .unwrap_or(t);
+        let host = host.split(':').next().unwrap_or(host);
+        if host.contains('.') && !is_local_socket_host(host) {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_filefix_comment_padding(text: &str) -> bool {

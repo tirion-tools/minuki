@@ -65,7 +65,7 @@ jobs:
       (github.event_name == 'issues' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     steps:
       - name: Inspect and neutralize ClickFix / malware replies
-        uses: tirion-tools/minuki@v0.5.2
+        uses: tirion-tools/minuki@v0.5.3
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           dry-run: "true"
@@ -85,7 +85,7 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 | `block-user` | `"false"` | Opt-in automatic user/org blocking on `Critical` payloads from untrusted accounts. |
 | `dry-run` | `"false"` | Report planned actions in the job summary without calling moderation APIs. |
 | `deep-deobfuscate` | `"true"` | Run the bounded Airbus CERT `minusone` AST pass (PowerShell + JavaScript) on suspicious snippets. |
-| `version` | `v0.5.2` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
+| `version` | `v0.5.3` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
 
 ## Outputs
 
@@ -107,7 +107,7 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 ## What It Detects
 
 - **PowerShell:** `-f` format strings, backticks, `[char[]]` joins, UTF-16LE `-EncodedCommand`, `[ScriptBlock]::Create`, wildcard `gcm` lookups, unreadable/oversized Base64 literals, and (in the GitHub Action binary) bounded AST unfolding via Airbus CERT `minusone` including `GzipStream`/`DeflateStream` decompression and JavaScript `child_process` obfuscation.
-- **POSIX & macOS:** `base64 -d | sh`, ANSI-C hex quotes, quote/backslash command splitting, process substitution (`bash <(curl ...)`), two-step download-then-execute chains across code blocks or plain text, `osascript`, and Gatekeeper quarantine stripping (`xattr -d com.apple.quarantine`).
+- **POSIX & macOS:** `base64 -d | sh`, `xxd -r -p | sh`, ANSI-C hex quotes, quote/backslash/newline and empty-variable (`$@`, `$*`, `${x}`, `$()`) command splitting, `$IFS` separators, Bash brace expansion, globbed binary paths (`/???/c?rl`), process substitution (`bash <(curl ...)`), here-strings (`sh<<<$(curl ...)`), reverse-shell/interpreter one-liners (`/dev/tcp`, `nc`/`openssl` pipes, PHP/Perl/Ruby eval-fetch), two-step download-then-execute chains across code blocks or plain text, `osascript`, and Gatekeeper quarantine stripping (`xattr -d com.apple.quarantine`).
 - **Windows LOLBins & FileFix:** `cmd` carets, `%COMSPEC%` slicing, `mshta`, `msiexec`, `certutil`, `bitsadmin`, `regsvr32`, `conhost --headless`, `finger.exe`, DNS-TXT cradles, public WebDAV UNC paths, and FileFix Explorer address-bar lures.
 - **Unicode & HTML evasion:** bidirectional overrides, zero-width characters, Cyrillic/Greek homoglyphs (UTS #39), fullwidth ASCII operators, HTML `<pre>` entities, and split inline tags.
 
