@@ -451,7 +451,7 @@ impl Tracker {
                 }
                 if remote_name || !named {
                     for url in args.iter().filter(|a| !a.starts_with('-')) {
-                        if remote_name && (url.contains("://") || url.contains('/')) {
+                        if remote_name && looks_like_remote_url(url) {
                             self.track(url.split(['?', '#']).next().unwrap_or(url));
                         }
                     }
@@ -558,8 +558,24 @@ impl Tracker {
 
     fn is_tracked(&self, path: &str) -> bool {
         let name = base_name(path);
-        self.files.contains(name) || (!self.files.is_empty() && name.contains('*'))
+        self.files.contains(name) || (!self.files.is_empty() && looks_like_file_glob(name))
     }
+}
+
+/// True for a URL or `host.tld/path`, false for English slash-words like `and/or` or `wget/curl`.
+fn looks_like_remote_url(token: &str) -> bool {
+    if token.contains("://") {
+        return true;
+    }
+    token
+        .split_once('/')
+        .is_some_and(|(host, path)| !path.is_empty() && host.contains('.'))
+}
+
+/// True for filename globs like `*.sh` or `setup*.exe`, false for sed/regex expressions like `s@.*<span`.
+fn looks_like_file_glob(name: &str) -> bool {
+    name.contains('*')
+        && !name.contains(['@', '=', '<', '>', ';', '(', ')', '{', '}', ' '])
 }
 
 /// Matches `python3 -m json.tool` / `python3 -m pprint` (only when `-m` comes immediately).
@@ -598,6 +614,12 @@ fn is_data_file(path: &str) -> bool {
 fn redirect_targets<'a>(tokens: &'a [String], op: char) -> impl Iterator<Item = &'a str> {
     tokens.iter().enumerate().filter_map(move |(i, tok)| {
         let at = tok.find(op)?;
+        if !tok[..at]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'&')
+        {
+            return None;
+        }
         let glued = tok[at..].trim_start_matches(op);
         let target = if glued.is_empty() {
             tokens.get(i + 1)?.as_str()
@@ -698,6 +720,8 @@ fn split_commands(text: &str) -> Vec<Command> {
                     };
                     let close = if *lone {
                         None
+                    } else if ch == '"' {
+                        find_unescaped_double_quote(&line[idx + 1..])
                     } else {
                         line[idx + 1..].find(ch)
                     };
@@ -745,6 +769,22 @@ fn split_commands(text: &str) -> Vec<Command> {
         let _ = (quoted_empty, has_word);
     }
     commands
+}
+
+fn find_unescaped_double_quote(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 #[cfg(test)]

@@ -601,3 +601,30 @@ fn runs_of_redirection_characters_are_fast() {
         assert!(start.elapsed() < Duration::from_secs(5), "slow on {filler:?}");
     }
 }
+
+#[test]
+fn real_github_archive_prose_sed_and_cjk_punctuation_stay_quiet() {
+    // Prose mentioning `wget and/or curl ... (wget) or --interface (curl)` must not track `or`.
+    assert_quiet(
+        "Support IPv6 when completing wget/curl\n\n\
+         We would like wget and/or curl to support IPv6 when completing --bind-address (wget) \
+         or --interface (curl), this is very useful for use with IPv6.",
+    );
+
+    // Bash helper piping curl into grep/sed with HTML tag regexes, escaped quotes, and `.*`.
+    assert_quiet(
+        "```bash\n\
+         RAW_LOG_URL=\"https://meetbot.example/log.html\"\n\
+         RAW_SUMMARY_URL=\"https://meetbot.example/summary.html\"\n\
+         timestamps=$(curl -s \"$RAW_LOG_URL\" | grep -Eo '<div class=\"row\">|<div class=\"t\">[0-9]+</div>')\n\
+         sed_commands=\"s@.*<span class=\\\"details\\\">.*($timestamp).*<\\/span>@<a href=\\\"$RAW_LOG_URL\\\">x<\\/a>@;\"\n\
+         curl -s \"$RAW_SUMMARY_URL\" | sed -E -e \"$sed_commands\" | sed '/<head>/,/<\\/head>/d'\n\
+         ```",
+    );
+
+    // CJK fullwidth punctuation in prose must not flag FullwidthAscii obfuscation.
+    let rustup_cjk = "curl -sSf https://sh.rustup.rs | sh # windows11，测试：ok（1）";
+    let report = inspect(rustup_cjk);
+    assert_eq!(report.severity, Severity::Info, "{report:?}");
+    assert!(report.obfuscations.is_empty(), "{report:?}");
+}

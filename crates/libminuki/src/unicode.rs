@@ -33,13 +33,22 @@ pub(crate) fn normalize_unicode(input: &str, max_bytes: usize) -> NormalizedInpu
         }
         if ('\u{FF01}'..='\u{FF5E}').contains(&ch) {
             let mapped = (ch as u32 - 0xFF01 + 0x21) as u8 as char;
-            cleaned.push(mapped);
-            has_fullwidth = true;
+            // Fullwidth letters, digits, and shell operators (`ｃｕｒｌ`, `ｈｔｔｐ`, `｜`) are
+            // obfuscation; ordinary CJK prose punctuation (`，`, `：`, `（`, `）`, `！`, `？`, `；`)
+            // appears routinely in CJK GitHub issues and must not turn benign text into Critical.
+            if mapped.is_ascii_alphanumeric()
+                || matches!(mapped, '|' | '/' | '\\' | '$' | '`' | '^' | '<' | '>' | '&')
+            {
+                cleaned.push(mapped);
+                has_fullwidth = true;
+                continue;
+            }
+            cleaned.push(ch);
             continue;
         }
         if ch == '\u{3000}' {
+            // Ideographic space is normal CJK whitespace; normalize without flagging obfuscation.
             cleaned.push(' ');
-            has_fullwidth = true;
             continue;
         }
         cleaned.push(ch);
