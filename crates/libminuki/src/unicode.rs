@@ -1,3 +1,6 @@
+use unicode_normalization::UnicodeNormalization;
+use unicode_security::{MixedScript, skeleton};
+
 use crate::types::ObfuscationKind;
 
 #[derive(Debug, Clone)]
@@ -8,8 +11,8 @@ pub(crate) struct NormalizedInput {
 }
 
 /// Truncate input safely at a UTF-8 character boundary and strip/record
-/// invisible characters, bidirectional overrides, fullwidth ASCII, and
-/// mixed-script/keyword-spoofing Cyrillic & Greek homoglyphs.
+/// invisible characters, bidirectional overrides, fullwidth/NFKC compatibility ASCII,
+/// and mixed-script/keyword-spoofing Unicode confusables (UTS #39 via `unicode-security`).
 pub(crate) fn normalize_unicode(input: &str, max_bytes: usize) -> NormalizedInput {
     let (bounded, truncated) = truncate_utf8(input, max_bytes);
 
@@ -34,11 +37,22 @@ pub(crate) fn normalize_unicode(input: &str, max_bytes: usize) -> NormalizedInpu
             has_fullwidth = true;
             continue;
         }
-        // Fullwidth ideographic space -> ASCII space
         if ch == '\u{3000}' {
             cleaned.push(' ');
             has_fullwidth = true;
             continue;
+        }
+        // Mathematical alphanumeric / compatibility ASCII spoofing (e.g., `𝐜𝐮𝐫𝐥`, `ʰᵗᵗᵖ`):
+        // fold via NFKC only when a non-ASCII char decomposes cleanly to printable ASCII.
+        if !ch.is_ascii() {
+            let nfkc: String = ch.nfkc().collect();
+            if !nfkc.is_empty()
+                && nfkc.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+            {
+                cleaned.push_str(&nfkc);
+                has_fullwidth = true;
+                continue;
+            }
         }
         cleaned.push(ch);
     }
@@ -102,74 +116,28 @@ fn is_invisible_char(ch: char) -> bool {
     )
 }
 
-/// Maps common Cyrillic/Greek confusable characters to their Latin ASCII lookalikes.
+/// Maps a single non-ASCII Unicode confusable character to its ASCII Latin lookalike using
+/// Unicode UTS #39 `skeleton` (`unicode-security`), preserving lowercase/uppercase where clear.
 fn confusable_to_ascii(ch: char) -> Option<char> {
-    match ch {
-        // Cyrillic lowercase
-        'а' => Some('a'),
-        'с' => Some('c'),
-        'ԁ' => Some('d'),
-        'е' => Some('e'),
-        'ё' => Some('e'),
-        'һ' => Some('h'),
-        'і' => Some('i'),
-        'ї' => Some('i'),
-        'ј' => Some('j'),
-        'к' => Some('k'),
-        'ӏ' => Some('l'),
-        'м' => Some('m'),
-        'о' => Some('o'),
-        'р' => Some('p'),
-        'ѕ' => Some('s'),
-        'т' => Some('t'),
-        'у' => Some('y'),
-        'х' => Some('x'),
-        'ѵ' => Some('v'),
-        // Cyrillic uppercase
-        'А' => Some('A'),
-        'В' => Some('B'),
-        'С' => Some('C'),
-        'Е' => Some('E'),
-        'Н' => Some('H'),
-        'І' => Some('I'),
-        'Ј' => Some('J'),
-        'К' => Some('K'),
-        'М' => Some('M'),
-        'О' => Some('O'),
-        'Р' => Some('P'),
-        'Ѕ' => Some('S'),
-        'Т' => Some('T'),
-        'Х' => Some('X'),
-        'Ү' => Some('Y'),
-        // Greek lowercase
-        'α' => Some('a'),
-        'ε' => Some('e'),
-        'ι' => Some('i'),
-        'κ' => Some('k'),
-        'ν' => Some('v'),
-        'ο' => Some('o'),
-        'ρ' => Some('p'),
-        'ς' => Some('c'),
-        'τ' => Some('t'),
-        'υ' => Some('u'),
-        'χ' => Some('x'),
-        // Greek uppercase
-        'Α' => Some('A'),
-        'Β' => Some('B'),
-        'Ε' => Some('E'),
-        'Ζ' => Some('Z'),
-        'Η' => Some('H'),
-        'Ι' => Some('I'),
-        'Κ' => Some('K'),
-        'Μ' => Some('M'),
-        'Ν' => Some('N'),
-        'Ο' => Some('O'),
-        'Ρ' => Some('P'),
-        'Τ' => Some('T'),
-        'Υ' => Some('Y'),
-        'Χ' => Some('X'),
-        _ => None,
+    if ch.is_ascii() {
+        return None;
     }
+    let mut buf = [0u8; 4];
+    let s = ch.encode_utf8(&mut buf);
+    let mut skel = skeleton(s);
+    let first = skel.next()?;
+    if skel.next().is_some() || !first.is_ascii_alphabetic() {
+        return None;
+    }
+    // UTS #39 maps many 'l'/'I' lookalikes (such as Cyrillic `і`, `І`) to 'l'; map lowercase
+    // Cyrillic/Greek dotted-i lookalikes cleanly to 'i' so `іrm` / `іex` unfold as expected.
+    let mapped = match ch {
+        'і' | 'ї' | 'ι' => 'i',
+        'І' | 'Ι' => 'I',
+        _ if ch.is_uppercase() => first.to_ascii_uppercase(),
+        _ => first.to_ascii_lowercase(),
+    };
+    Some(mapped)
 }
 
 const SPOOFED_KEYWORDS: &[&str] = &[
@@ -198,10 +166,14 @@ fn is_token_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_' | ':' | '/' | '\\')
 }
 
-/// Normalize homoglyphs token-by-token so normal Cyrillic/Greek prose is not
-/// falsely flagged, while mixed-script tokens (e.g. `cуrl`, `syslоg.example`)
-/// and exact command-keyword lookalikes are caught and normalized.
+/// Normalize homoglyphs token-by-token using UTS #39 (`unicode-security`) so normal Cyrillic,
+/// Greek, or CJK prose is never falsely flagged, while mixed-script tokens (`cуrl`,
+/// `syslоg.example`) and exact command-keyword lookalikes are caught and unfolded.
 fn normalize_homoglyph_tokens(input: &str) -> (String, bool) {
+    if input.is_ascii() {
+        return (input.to_string(), false);
+    }
+
     let mut out = String::with_capacity(input.len());
     let mut detected = false;
     let mut chars = input.char_indices().peekable();
@@ -222,6 +194,11 @@ fn normalize_homoglyph_tokens(input: &str) -> (String, bool) {
             }
         }
         let token = &input[start..end];
+        if token.is_ascii() {
+            out.push_str(token);
+            continue;
+        }
+
         let mut has_ascii_alpha = false;
         let mut has_confusable = false;
         let mut has_non_confusable_non_ascii = false;
@@ -238,24 +215,23 @@ fn normalize_homoglyph_tokens(input: &str) -> (String, bool) {
             }
         }
 
-        if has_confusable {
+        if has_confusable && !has_non_confusable_non_ascii {
             let mapped: String = token
                 .chars()
-                .map(|tc| confusable_to_ascii(tc).unwrap_or(tc))
+                .map(|c| confusable_to_ascii(c).unwrap_or(c))
                 .collect();
-            let lower = mapped.to_ascii_lowercase();
-            let is_keyword = SPOOFED_KEYWORDS.contains(&lower.as_str());
-            let is_mixed_script = has_ascii_alpha || (token.contains('.') && !has_non_confusable_non_ascii);
+            let mapped_lower = mapped.to_ascii_lowercase();
+            let is_mixed_script = has_ascii_alpha || !token.is_single_script();
+            let is_spoofed_keyword = SPOOFED_KEYWORDS.contains(&mapped_lower.as_str());
 
-            if is_mixed_script || is_keyword {
+            if is_mixed_script || is_spoofed_keyword {
                 detected = true;
                 out.push_str(&mapped);
-            } else {
-                out.push_str(token);
+                continue;
             }
-        } else {
-            out.push_str(token);
         }
+
+        out.push_str(token);
     }
 
     (out, detected)

@@ -10,6 +10,7 @@ mod base64;
 mod chain;
 mod credentials;
 mod deobfuscate;
+mod document;
 mod installer;
 mod rules;
 mod types;

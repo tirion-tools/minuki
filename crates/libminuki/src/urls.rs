@@ -329,6 +329,14 @@ pub(crate) fn looks_like_bare_host_or_url(cand: &str) -> bool {
     if NON_TLD_FILE_EXTENSIONS.contains(&tld.as_str()) {
         return false;
     }
+    // Require a real ICANN/Mozilla Public Suffix (or RFC 2606 reserved test TLD) so arbitrary
+    // dotted identifiers like `json.tool`, `model.gguf`, or `config.toml` never look like domains.
+    let is_rfc2606 = matches!(tld.as_str(), "example" | "test" | "invalid");
+    let is_known_psl = psl::suffix(host_no_port.to_ascii_lowercase().as_bytes())
+        .is_some_and(|s| s.is_known());
+    if !is_rfc2606 && !is_known_psl {
+        return false;
+    }
     // Avoid mistaking PowerShell `.NET` type names like `Net.WebClient` or `System.Text.Encoding`
     if matches!(
         labels[0].to_ascii_lowercase().as_str(),
@@ -341,65 +349,107 @@ pub(crate) fn looks_like_bare_host_or_url(cand: &str) -> bool {
 }
 
 fn classify_url(raw: &str, default_scheme: Option<&str>) -> Option<ExtractedUrl> {
-    let (scheme, after_scheme) = if let Some(idx) = raw.find("://") {
-        (&raw[..idx], &raw[idx + 3..])
+    let explicit_scheme = raw.contains("://");
+    let candidate = if explicit_scheme {
+        raw.to_string()
     } else if let Some(s) = default_scheme {
-        (s, raw)
+        format!("{s}://{raw}")
     } else {
         return None;
     };
 
+    // Reject path-traversal / backslash tricks on the raw URL before WHATWG normalization hides
+    // them, so `raw.githubusercontent.com/nvm-sh/nvm/../../evil/x/main/a.sh` can never pass.
+    let raw_lower = raw.to_ascii_lowercase();
+    let raw_has_traversal =
+        raw.contains("..") || raw_lower.contains("%2e") || raw.contains('\\');
+
+    if let Ok(parsed) = url::Url::parse(&candidate) {
+        let scheme = parsed.scheme();
+        if !matches!(scheme, "http" | "https" | "ftp" | "smb" | "finger" | "dns") {
+            return None;
+        }
+        let host_raw = parsed.host_str()?;
+        let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty()
+            || (!explicit_scheme
+                && !host.contains('.')
+                && host != "localhost"
+                && !host.contains(':'))
+        {
+            return None;
+        }
+
+        let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+        let path_part = match (parsed.path(), parsed.query()) {
+            ("/", None) if !raw.ends_with('/') => String::new(),
+            (p, Some(q)) => format!("{p}?{q}"),
+            (p, None) => p.to_string(),
+        };
+        let path_lower = parsed.path().to_ascii_lowercase();
+        let normalized = format!("{scheme}://{host}{path_part}");
+        let defanged = defang_url(&normalized);
+
+        let is_ip = matches!(parsed.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)))
+            || is_raw_ip(&host);
+
+        let classification = if is_webhook_sink(&host, &path_lower) {
+            UrlClassification::WebhookSink
+        } else if !has_userinfo
+            && !raw_has_traversal
+            && is_allowlisted_installer(scheme, &host, parsed.path())
+        {
+            UrlClassification::Allowlisted
+        } else if is_ip {
+            UrlClassification::RawIp
+        } else if URL_SHORTENERS.contains(&host.as_str()) {
+            UrlClassification::UrlShortener
+        } else if PASTE_OR_RAW_HOSTS.contains(&host.as_str()) {
+            UrlClassification::PasteOrRawHost
+        } else {
+            UrlClassification::Untrusted
+        };
+
+        return Some(ExtractedUrl {
+            raw: raw.to_string(),
+            normalized,
+            host,
+            defanged,
+            classification,
+        });
+    }
+
+    // Fallback for explicit-scheme shell-variable targets (`http://$h/a`) that are not RFC URLs.
+    if !explicit_scheme {
+        return None;
+    }
+    let idx = raw.find("://")?;
+    let scheme = &raw[..idx];
+    let after_scheme = &raw[idx + 3..];
     if after_scheme.is_empty() {
         return None;
     }
-
     let (authority, path) = match after_scheme.find(['/', '?', '#']) {
-        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        Some(pos) => (&after_scheme[..pos], &after_scheme[pos..]),
         None => (after_scheme, ""),
     };
-
-    // Strip optional `user:pass@`
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host_raw = if host_port.starts_with('[') {
-        host_port
-            .strip_prefix('[')
-            .and_then(|s| s.split(']').next())
-            .unwrap_or(host_port)
-    } else {
-        host_port.split(':').next().unwrap_or(host_port)
-    };
-
-    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
-    // With an explicit scheme, a dotless host (`3232235777`, `0x7f000001`, `$h`, `intranet`) is
-    // still a real target. Dropping it would leave only the allowlisted URLs visible.
-    let explicit_scheme = raw.contains("://");
-    if host.is_empty()
-        || (!explicit_scheme
-            && !host.contains('.')
-            && host != "localhost"
-            && !host.contains(':'))
-    {
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
         return None;
     }
-
-    let path_lower = path.to_ascii_lowercase();
     let normalized = format!("{}://{}{}", scheme.to_ascii_lowercase(), host, path);
     let defanged = defang_url(&normalized);
-
-    let classification = if is_webhook_sink(&host, &path_lower) {
-        UrlClassification::WebhookSink
-    } else if is_allowlisted_installer(scheme, &host, path) {
-        UrlClassification::Allowlisted
-    } else if is_raw_ip(&host) {
+    let classification = if is_raw_ip(&host) {
         UrlClassification::RawIp
-    } else if URL_SHORTENERS.contains(&host.as_str()) {
-        UrlClassification::UrlShortener
-    } else if PASTE_OR_RAW_HOSTS.contains(&host.as_str()) {
-        UrlClassification::PasteOrRawHost
     } else {
         UrlClassification::Untrusted
     };
-
     Some(ExtractedUrl {
         raw: raw.to_string(),
         normalized,

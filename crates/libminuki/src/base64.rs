@@ -1,9 +1,13 @@
-/// Pure-Rust bounded Base64 decoder supporting standard and URL-safe alphabets.
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+
+/// Bounded Base64 decoder supporting standard and URL-safe alphabets via the `base64` crate.
 /// Returns `None` on invalid characters, excessive length, or too-short inputs.
 pub(crate) fn decode_base64(input: &str, max_decoded_bytes: usize) -> Option<Vec<u8>> {
-    // Collect non-whitespace ASCII bytes and validate alphabet.
-    let mut vals: Vec<u8> = Vec::with_capacity(input.len().min(max_decoded_bytes * 2));
+    // Strip ASCII whitespace and validate padding before decoding; reject oversized inputs early.
+    let mut cleaned = Vec::with_capacity(input.len().min(max_decoded_bytes * 2));
     let mut padding = 0usize;
+    let mut url_safe = false;
 
     for b in input.bytes() {
         if b.is_ascii_whitespace() {
@@ -14,64 +18,31 @@ pub(crate) fn decode_base64(input: &str, max_decoded_bytes: usize) -> Option<Vec
             continue;
         }
         if padding > 0 {
-            // Non-padding character after '='
             return None;
         }
-        let v = decode_b64_byte(b)?;
-        vals.push(v);
-        if (vals.len() * 3) / 4 > max_decoded_bytes {
+        if b == b'-' || b == b'_' {
+            url_safe = true;
+        }
+        cleaned.push(b);
+        if (cleaned.len() * 3) / 4 > max_decoded_bytes {
             return None;
         }
     }
 
-    if vals.len() < 4 || vals.len() % 4 == 1 {
+    if cleaned.len() < 4 || cleaned.len() % 4 == 1 {
         return None;
     }
 
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let mut i = 0;
-    while i + 4 <= vals.len() {
-        let a = vals[i];
-        let b = vals[i + 1];
-        let c = vals[i + 2];
-        let d = vals[i + 3];
-        out.push((a << 2) | (b >> 4));
-        out.push((b << 4) | (c >> 2));
-        out.push((c << 6) | d);
-        i += 4;
-    }
+    let decoded = if url_safe {
+        URL_SAFE_NO_PAD.decode(&cleaned).ok()?
+    } else {
+        STANDARD_NO_PAD.decode(&cleaned).ok()?
+    };
 
-    match vals.len() - i {
-        2 => {
-            let a = vals[i];
-            let b = vals[i + 1];
-            out.push((a << 2) | (b >> 4));
-        }
-        3 => {
-            let a = vals[i];
-            let b = vals[i + 1];
-            let c = vals[i + 2];
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-        }
-        _ => {}
-    }
-
-    if out.len() > max_decoded_bytes {
+    if decoded.len() > max_decoded_bytes {
         return None;
     }
-    Some(out)
-}
-
-fn decode_b64_byte(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' | b'-' => Some(62),
-        b'/' | b'_' => Some(63),
-        _ => None,
-    }
+    Some(decoded)
 }
 
 /// Decode Base64 as UTF-16LE (PowerShell `-EncodedCommand` standard).
