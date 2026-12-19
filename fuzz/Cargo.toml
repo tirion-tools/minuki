@@ -1,0 +1,19 @@
+[package]
+name = "libminuki-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+libminuki = { path = "../crates/libminuki" }
+
+[[bin]]
+name = "inspect_any"
+path = "fuzz_targets/inspect_any.rs"
+test = false
+doc = false
+bench = false

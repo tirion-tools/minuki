@@ -1,0 +1,117 @@
+name: "Minuki Repo Shield"
+description: "Statically detects, deletes/minimizes, and auto-blocks obfuscated malware and ClickFix bot replies on GitHub issues, PRs, and discussions."
+
+inputs:
+  github-token:
+    description: "GitHub token used to delete/minimize comments and close/lock spam issues or discussions (defaults to GITHUB_TOKEN)"
+    required: false
+    default: ${{ github.token }}
+  block-token:
+    description: "Optional GitHub token with org user-blocking permission (e.g. org secret MINUKI_BLOCK_TOKEN)"
+    required: false
+    default: ""
+  critical-action:
+    description: "Moderation action for Critical comments from non-maintainers: 'delete' or 'minimize'"
+    required: false
+    default: "delete"
+  block-user:
+    description: "Automatically block untrusted authors who post Critical malware payloads"
+    required: false
+    default: "true"
+  dry-run:
+    description: "Evaluate and report planned actions without calling GitHub moderation APIs"
+    required: false
+    default: "false"
+  release-repo:
+    description: "Repository hosting prebuilt minuki release binaries"
+    required: false
+    default: "tirion-tools/minuki"
+  version:
+    description: "Release tag to download (e.g. v0.1.0) or 'latest'; falls back to building from action source"
+    required: false
+    default: "latest"
+
+outputs:
+  severity:
+    description: "Effective severity (info, low, medium, high, critical)"
+    value: ${{ steps.guard.outputs.severity }}
+  content_action:
+    description: "Result of comment/issue/discussion moderation action"
+    value: ${{ steps.guard.outputs.content_action }}
+  block_action:
+    description: "Result of org/user blocking action"
+    value: ${{ steps.guard.outputs.block_action }}
+  author:
+    description: "Author login of the inspected event"
+    value: ${{ steps.guard.outputs.author }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Restore cached minuki binary
+      id: cache-bin
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/minuki-bin
+        key: minuki-linux-x86_64-${{ inputs.version }}-${{ hashFiles(format('{0}/Cargo.lock', github.action_path)) }}
+
+    - name: Install or build minuki binary
+      if: steps.cache-bin.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        RELEASE_REPO: ${{ inputs.release-repo }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        BIN_DIR="${RUNNER_TEMP}/minuki-bin"
+        STAGE_DIR="${RUNNER_TEMP}/minuki-stage"
+        mkdir -p "$BIN_DIR" "$STAGE_DIR"
+        BIN_PATH="${BIN_DIR}/minuki"
+
+        if [ "$VERSION" = "latest" ]; then
+          BASE_URL="https://github.com/${RELEASE_REPO}/releases/latest/download"
+        else
+          BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${VERSION}"
+        fi
+        DL_URL="${BASE_URL}/minuki-linux-x86_64"
+        SHA_URL="${DL_URL}.sha256"
+
+        if curl -fsSL --retry 2 --max-time 10 -o "${STAGE_DIR}/minuki-linux-x86_64" "$DL_URL" 2>/dev/null \
+          && curl -fsSL --retry 2 --max-time 10 -o "${STAGE_DIR}/minuki-linux-x86_64.sha256" "$SHA_URL" 2>/dev/null; then
+          if (cd "$STAGE_DIR" && sha256sum -c minuki-linux-x86_64.sha256); then
+            mv "${STAGE_DIR}/minuki-linux-x86_64" "$BIN_PATH"
+            chmod +x "$BIN_PATH"
+            rm -rf "$STAGE_DIR"
+            echo "Downloaded and SHA-256 verified prebuilt minuki from ${DL_URL}"
+          else
+            rm -rf "$STAGE_DIR"
+            echo "::error::SHA-256 checksum verification failed for ${DL_URL}" >&2
+            exit 1
+          fi
+        else
+          rm -rf "$STAGE_DIR"
+          echo "Prebuilt binary/checksum not available at ${DL_URL}; building from source..."
+          cargo build --release --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" -p minuki-cli
+          cp "${GITHUB_ACTION_PATH}/target/release/minuki" "$BIN_PATH"
+          chmod +x "$BIN_PATH"
+        fi
+
+    - name: Run minuki github-check
+      id: guard
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        MINUKI_BLOCK_TOKEN: ${{ inputs.block-token }}
+        CRITICAL_ACTION: ${{ inputs.critical-action }}
+        BLOCK_USER: ${{ inputs.block-user }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        set -euo pipefail
+        ARGS=(github-check --critical-action "$CRITICAL_ACTION")
+        if [ "$BLOCK_USER" != "true" ]; then
+          ARGS+=(--no-block)
+        fi
+        if [ "$DRY_RUN" = "true" ]; then
+          ARGS+=(--dry-run)
+        fi
+        "${RUNNER_TEMP}/minuki-bin/minuki" "${ARGS[@]}"

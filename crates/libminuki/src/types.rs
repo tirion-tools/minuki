@@ -1,0 +1,238 @@
+use core::fmt;
+
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
+/// Default maximum bytes accepted per inspection (64 KiB).
+pub const DEFAULT_MAX_INPUT_BYTES: usize = 65_536;
+/// Hard ceiling for `InspectConfig::max_input_bytes` (256 KiB).
+pub const HARD_MAX_INPUT_BYTES: usize = 262_144;
+/// Default maximum static deobfuscation rounds.
+pub const DEFAULT_MAX_ROUNDS: usize = 8;
+/// Default maximum decoded Base64 payload size (16 KiB).
+pub const DEFAULT_MAX_DECODED_B64_BYTES: usize = 16_384;
+/// Default maximum expanded text buffer size during unfolding (128 KiB).
+pub const DEFAULT_MAX_EXPANDED_BYTES: usize = 131_072;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum Severity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Low => "low",
+            Severity::Medium => "medium",
+            Severity::High => "high",
+            Severity::Critical => "critical",
+        }
+    }
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum RuleId {
+    /// Obfuscated download-and-execute (Critical).
+    R1,
+    /// Encoded shell execution (Critical when malicious).
+    R2,
+    /// Unobfuscated download-and-execute from untrusted host (High).
+    R3,
+    /// ClickFix / Run-box social engineering lure framing.
+    R4,
+    /// Credential, wallet, or Defender/AMSI tampering primitives.
+    R5,
+}
+
+impl RuleId {
+    pub fn code(self) -> &'static str {
+        match self {
+            RuleId::R1 => "R1",
+            RuleId::R2 => "R2",
+            RuleId::R3 => "R3",
+            RuleId::R4 => "R4",
+            RuleId::R5 => "R5",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            RuleId::R1 => "Obfuscated download-and-execute",
+            RuleId::R2 => "Encoded shell execution",
+            RuleId::R3 => "Unobfuscated download-and-execute from untrusted host",
+            RuleId::R4 => "ClickFix / Run-box lure framing",
+            RuleId::R5 => "Credential, wallet, or security-tampering primitive",
+        }
+    }
+}
+
+impl fmt::Display for RuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum ObfuscationKind {
+    BidiOverride,
+    InvisibleUnicode,
+    Homoglyph,
+    FullwidthAscii,
+    BacktickEscape,
+    CaretEscape,
+    QuoteOrBackslashSplit,
+    AnsiCQuote,
+    FormatOperator,
+    StringConcat,
+    CharCodeJoin,
+    StringReplace,
+    StringReverse,
+    VariableFold,
+    EnvVarSlice,
+    Base64Decode,
+    EncodedCommand,
+}
+
+impl ObfuscationKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ObfuscationKind::BidiOverride => "Unicode bidirectional override",
+            ObfuscationKind::InvisibleUnicode => "invisible zero-width Unicode characters",
+            ObfuscationKind::Homoglyph => "Cyrillic/Greek homoglyph spoofing",
+            ObfuscationKind::FullwidthAscii => "fullwidth Unicode characters",
+            ObfuscationKind::BacktickEscape => "PowerShell backtick evasion",
+            ObfuscationKind::CaretEscape => "Windows cmd caret escaping",
+            ObfuscationKind::QuoteOrBackslashSplit => "shell quote/backslash command splitting",
+            ObfuscationKind::AnsiCQuote => "ANSI-C / hex-octal character encoding",
+            ObfuscationKind::FormatOperator => "PowerShell -f format string obfuscation",
+            ObfuscationKind::StringConcat => "string concatenation assembly",
+            ObfuscationKind::CharCodeJoin => "character-code array assembly",
+            ObfuscationKind::StringReplace => "dynamic string replacement",
+            ObfuscationKind::StringReverse => "reversed string payload",
+            ObfuscationKind::VariableFold => "variable-split command assembly",
+            ObfuscationKind::EnvVarSlice => "cmd environment-variable slicing",
+            ObfuscationKind::Base64Decode => "Base64-encoded payload",
+            ObfuscationKind::EncodedCommand => "PowerShell -EncodedCommand",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum UrlClassification {
+    Allowlisted,
+    RawIp,
+    UrlShortener,
+    PasteOrRawHost,
+    WebhookSink,
+    Untrusted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ExtractedUrl {
+    pub raw: String,
+    pub normalized: String,
+    pub host: String,
+    pub defanged: String,
+    pub classification: UrlClassification,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Finding {
+    pub rule: RuleId,
+    pub severity: Severity,
+    pub summary: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct InspectConfig {
+    pub max_input_bytes: usize,
+    pub max_rounds: usize,
+    pub max_decoded_b64_bytes: usize,
+    pub max_expanded_bytes: usize,
+    pub document_mode: bool,
+}
+
+impl Default for InspectConfig {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
+            max_rounds: DEFAULT_MAX_ROUNDS,
+            max_decoded_b64_bytes: DEFAULT_MAX_DECODED_B64_BYTES,
+            max_expanded_bytes: DEFAULT_MAX_EXPANDED_BYTES,
+            document_mode: false,
+        }
+    }
+}
+
+impl InspectConfig {
+    pub fn document() -> Self {
+        Self {
+            document_mode: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn clamped(&self) -> Self {
+        Self {
+            max_input_bytes: self.max_input_bytes.clamp(64, HARD_MAX_INPUT_BYTES),
+            max_rounds: self.max_rounds.clamp(1, 16),
+            max_decoded_b64_bytes: self.max_decoded_b64_bytes.clamp(64, 65_536),
+            max_expanded_bytes: self.max_expanded_bytes.clamp(256, 262_144),
+            document_mode: self.document_mode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Report {
+    pub severity: Severity,
+    pub summary: String,
+    pub original: String,
+    pub deobfuscated: String,
+    pub decoded_payloads: Vec<String>,
+    pub extracted_urls: Vec<ExtractedUrl>,
+    pub obfuscations: Vec<ObfuscationKind>,
+    pub findings: Vec<Finding>,
+    pub rounds: usize,
+    pub truncated: bool,
+}
+
+impl Report {
+    /// Returns true if the report meets or exceeds the given severity threshold.
+    pub fn is_at_least(&self, min: Severity) -> bool {
+        self.severity >= min
+    }
+
+    /// Returns true if the given rule triggered.
+    pub fn has_rule(&self, rule: RuleId) -> bool {
+        self.findings.iter().any(|f| f.rule == rule)
+    }
+
+    /// Returns true if the given obfuscation kind was recorded.
+    pub fn has_obfuscation(&self, kind: ObfuscationKind) -> bool {
+        self.obfuscations.contains(&kind)
+    }
+}

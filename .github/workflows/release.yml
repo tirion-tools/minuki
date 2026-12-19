@@ -1,0 +1,28 @@
+name: Release minuki Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release minuki binary
+        run: cargo build --release -p minuki-cli
+      - name: Package release asset
+        run: |
+          cp target/release/minuki minuki-linux-x86_64
+          sha256sum minuki-linux-x86_64 > minuki-linux-x86_64.sha256
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            minuki-linux-x86_64
+            minuki-linux-x86_64.sha256
