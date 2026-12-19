@@ -11,15 +11,17 @@ A static command deobfuscator and guard that catches obfuscated download-and-exe
 1. **GitHub Repo Shield** — automatically detects, hides/deletes, and blocks malware bot replies on GitHub issues, PRs, and discussions within seconds of posting.
 2. **Desktop Clipboard & Terminal Guard (Windows & Linux)** — catches obfuscated or download-and-run commands copied to the clipboard or pasted into `Win+R`, PowerShell, `cmd`, or a Linux terminal, shows what the command actually downloads in plain language, and stops accidental execution.
 
-## Origin
+## Why
 
-On 2026-12-17, 35 seconds after a tester opened `tirion-tools/graphein#5`, an automated bot account replied with an LLM-tailored message echoing the exact bug details and asking the user to paste an obfuscated PowerShell one-liner into Windows PowerShell:
+A bot on GitHub got a friend to run an obfuscated `irm` command that downloaded an infostealer to his machine. If it can happen to someone as technically astute as him, it can happen to all of us. Minuki is backup for those days when we're distracted, tired or too burnt to see the pitfall.
+
+Automated bots watch public repositories and reply to fresh issues with tailored messages asking the reader to paste an obfuscated PowerShell or shell one-liner, such as:
 
 ```text
 iex (irm ("s{0}log.{1}" -f "ys","example"))
 ```
 
-That payload pattern statically unfolds to downloading and executing a script from an obfuscated host (`syslog[.]example` above; real campaigns target rotating throwaway domains). The same social-engineering pattern — ClickFix fake CAPTCHAs, fake error fixes, and automated GitHub issue replies — now hits both developers and everyday Windows/Linux users.
+That payload pattern statically unfolds to downloading and executing a script from an obfuscated host (`syslog[.]example` above; real campaigns target rotating throwaway domains). The same social-engineering pattern — ClickFix fake CAPTCHAs, fake error fixes, and automated GitHub issue replies — now hits both developers and everyday Windows and Linux users.
 
 ## Core Design Principles
 
