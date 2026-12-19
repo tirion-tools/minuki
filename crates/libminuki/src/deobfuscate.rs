@@ -614,6 +614,7 @@ fn decode_ps_char_arrays(input: &str, signals: &mut Vec<ObfuscationKind>) -> Str
         return input.to_string();
     }
 
+    let parens = ParenIndex::build(input);
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     let n = input.len();
@@ -638,7 +639,7 @@ fn decode_ps_char_arrays(input: &str, signals: &mut Vec<ObfuscationKind>) -> Str
                 k += 1;
             }
             if k < n && bytes[k] == b'(' {
-                if let Some(close) = find_matching_paren(input, k) {
+                if let Some(close) = parens.close_of(k) {
                     let inner = &input[k + 1..close];
                     let parts: Vec<&str> = inner.split(',').collect();
                     if !parts.is_empty() && parts.len() <= 512 {
@@ -681,6 +682,7 @@ fn decode_ps_single_chars(input: &str, signals: &mut Vec<ObfuscationKind>) -> St
         return input.to_string();
     }
 
+    let parens = ParenIndex::build(input);
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     let n = input.len();
@@ -702,7 +704,7 @@ fn decode_ps_single_chars(input: &str, signals: &mut Vec<ObfuscationKind>) -> St
                 k += 1;
             }
             let (num_slice, end_idx) = if k < n && bytes[k] == b'(' {
-                if let Some(close) = find_matching_paren(input, k) {
+                if let Some(close) = parens.close_of(k) {
                     (&input[k + 1..close], close + 1)
                 } else {
                     ("", k)
@@ -972,7 +974,8 @@ fn fold_ps_reverse_slice(input: &str, signals: &mut Vec<ObfuscationKind>) -> Str
         if cur < n && (bytes[cur] == b'\'' || bytes[cur] == b'"') {
             if let Some((lit, after_lit)) = read_quoted_literal(input, cur) {
                 if input[after_lit..].starts_with("[-1..-") {
-                    if let Some(close_br) = input[after_lit..].find(']') {
+                    let br_limit = (after_lit + 48).min(n);
+                    if let Some(close_br) = bytes[after_lit..br_limit].iter().position(|&b| b == b']') {
                         let mut end_idx = after_lit + close_br + 1;
                         // Consume optional trailing `-join ''` / `-join ""`
                         let mut k = end_idx;
@@ -1101,6 +1104,7 @@ fn fold_string_replace(
         return input.to_string();
     }
 
+    let parens = ParenIndex::build(input);
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let n = bytes.len();
@@ -1118,7 +1122,7 @@ fn fold_string_replace(
                     }
                     if starts_with_ignore_ascii_case(&input[pos..], ".replace(") {
                         let open = pos + 8; // '('
-                        if let Some(close) = find_matching_paren(input, open) {
+                        if let Some(close) = parens.close_of(open) {
                             if let Some((old, new)) = parse_two_string_args(&input[open + 1..close]) {
                                 if !old.is_empty() && val.len() + new.len() * 4 <= max_len {
                                     val = val.replace(&old, &new);
@@ -1242,6 +1246,7 @@ fn fold_ps_join(
         return input.to_string();
     }
 
+    let parens = ParenIndex::build(input);
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let n = bytes.len();
@@ -1260,7 +1265,7 @@ fn fold_ps_join(
         };
         if let Some(jplen) = join_prefix_len {
             let open = i + jplen;
-            if let Some(close) = find_matching_paren(input, open) {
+            if let Some(close) = parens.close_of(open) {
                 let inner = &input[open + 1..close];
                 let inner_bytes = inner.as_bytes();
                 let mut k = 0;
@@ -1280,7 +1285,10 @@ fn fold_ps_join(
                             p += 1;
                         }
                         let list_str = if p < inner_bytes.len() && inner_bytes[p] == b'(' {
-                            find_matching_paren(inner, p).map(|c| &inner[p + 1..c])
+                            parens
+                                .close_of(open + 1 + p)
+                                .filter(|&c| c <= close)
+                                .map(|c| &input[open + 1 + p + 1..c])
                         } else {
                             Some(&inner[p..])
                         };
@@ -1318,7 +1326,7 @@ fn fold_ps_join(
                 k += 1;
             }
             if k < n && bytes[k] == b'(' {
-                if let Some(close) = find_matching_paren(input, k) {
+                if let Some(close) = parens.close_of(k) {
                     if let Some(items) = parse_quoted_list(&input[k + 1..close]) {
                         let joined = items.concat();
                         if joined.len() <= max_len {
@@ -1347,7 +1355,7 @@ fn fold_ps_join(
             None
         };
         if let Some(open) = arr_start {
-            if let Some(close) = find_matching_paren(input, open) {
+            if let Some(close) = parens.close_of(open) {
                 let mut k = close + 1;
                 while k < n && bytes[k].is_ascii_whitespace() {
                     k += 1;
@@ -1563,7 +1571,8 @@ fn fold_cmd_env_vars(
     while i < n {
         if bytes[i] == b'%' || bytes[i] == b'!' {
             let delim = bytes[i];
-            if let Some(rel_end) = input[i + 1..].find(delim as char) {
+            let end_limit = (i + 1 + 66).min(n);
+            if let Some(rel_end) = bytes[i + 1..end_limit].iter().position(|&b| b == delim) {
                 let inner = &input[i + 1..i + 1 + rel_end];
                 if !inner.is_empty() && inner.len() <= 64 && !inner.contains(' ') {
                     if let Some((var_name, slice_spec)) = inner.split_once(":~") {
@@ -1745,8 +1754,14 @@ fn fold_shell_variables(
     let mut in_double = false;
     let mut folded_any = false;
 
+    let mut range_idx = 0usize;
     while i < n {
-        let in_assign = assign_ranges.iter().any(|&(s, e)| i >= s && i < e);
+        while range_idx < assign_ranges.len() && assign_ranges[range_idx].1 <= i {
+            range_idx += 1;
+        }
+        let in_assign = assign_ranges
+            .get(range_idx)
+            .is_some_and(|&(s, e)| i >= s && i < e);
         let ch = input[i..].chars().next().unwrap();
 
         if ch == '\'' && !in_double {
@@ -1763,9 +1778,10 @@ fn fold_shell_variables(
         }
 
         if !in_assign && !in_single && ch == '$' && i + 1 < n {
-            // Check `${name}` or `$name`
+            // Check `${name}` or `$name` (bounded scan so unclosed `${` stays linear).
             let (name_slice, end_idx) = if bytes[i + 1] == b'{' {
-                if let Some(rel) = input[i + 2..].find('}') {
+                let brace_limit = (i + 2 + 128).min(n);
+                if let Some(rel) = bytes[i + 2..brace_limit].iter().position(|&b| b == b'}') {
                     (&input[i + 2..i + 2 + rel], i + 2 + rel + 1)
                 } else {
                     ("", i + 1)
@@ -1949,6 +1965,7 @@ fn decode_ps_from_base64(
         return input.to_string();
     }
 
+    let parens = ParenIndex::build(input);
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     let n = input.len();
@@ -1958,7 +1975,7 @@ fn decode_ps_from_base64(
         if let Some(rel_fb64) = lower[i..].find("frombase64string(") {
             let fb64_abs = i + rel_fb64;
             let open_paren = fb64_abs + "frombase64string".len();
-            if let Some(close_paren) = find_matching_paren(input, open_paren) {
+            if let Some(close_paren) = parens.close_of(open_paren) {
                 let inner = input[open_paren + 1..close_paren].trim();
                 let b64_opt = if inner.starts_with('"') || inner.starts_with('\'') {
                     read_quoted_literal(inner, 0).map(|(v, _)| v)
@@ -2216,22 +2233,23 @@ fn match_base64_decode_cmd(input: &str, start: usize) -> Option<usize> {
 // ============================================================================
 
 pub(crate) fn read_quoted_literal(input: &str, start: usize) -> Option<(String, usize)> {
+    const MAX_LITERAL_BYTES: usize = 16_384;
     let bytes = input.as_bytes();
     let n = bytes.len();
     if start >= n || (bytes[start] != b'"' && bytes[start] != b'\'') {
         return None;
     }
     let quote = bytes[start];
+    let limit = (start + 1 + MAX_LITERAL_BYTES).min(n);
     let mut out = String::new();
     let mut i = start + 1;
-    while i < n {
+    while i < limit {
         if quote == b'"' && bytes[i] == b'`' && i + 1 < n && bytes[i + 1] == b'"' {
             out.push('"');
             i += 2;
             continue;
         }
         if quote == b'\'' && bytes[i] == b'\'' && i + 1 < n && bytes[i + 1] == b'\'' {
-            // PowerShell escaped single quote `''` (only treat as escaped if not immediately followed by word end? Wait: careful with `c''url`, which was already stripped in Pass A!)
             out.push('\'');
             i += 2;
             continue;
@@ -2246,35 +2264,39 @@ pub(crate) fn read_quoted_literal(input: &str, start: usize) -> Option<(String, 
     None
 }
 
-fn find_matching_paren(input: &str, open_idx: usize) -> Option<usize> {
-    let bytes = input.as_bytes();
-    let n = bytes.len();
-    if open_idx >= n || bytes[open_idx] != b'(' {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = open_idx;
-    while i < n {
-        let b = bytes[i];
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if b == b'"' && !in_single {
-            in_double = !in_double;
-        } else if !in_single && !in_double {
-            if b == b'(' {
-                depth += 1;
-            } else if b == b')' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(i);
+/// Precomputed matching parenthesis table built in a single linear pass so lookups are O(1)
+/// even on 264 KiB adversarial comments full of unclosed `(`.
+struct ParenIndex {
+    matches: HashMap<usize, usize>,
+}
+
+impl ParenIndex {
+    fn build(input: &str) -> Self {
+        let mut matches = HashMap::new();
+        let mut stack: Vec<usize> = Vec::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        for (i, &b) in input.as_bytes().iter().enumerate() {
+            if b == b'\'' && !in_double {
+                in_single = !in_single;
+            } else if b == b'"' && !in_single {
+                in_double = !in_double;
+            } else if !in_single && !in_double {
+                if b == b'(' {
+                    stack.push(i);
+                } else if b == b')' {
+                    if let Some(open) = stack.pop() {
+                        matches.insert(open, i);
+                    }
                 }
             }
         }
-        i += 1;
+        Self { matches }
     }
-    None
+
+    fn close_of(&self, open_idx: usize) -> Option<usize> {
+        self.matches.get(&open_idx).copied()
+    }
 }
 
 fn escape_dq(s: &str) -> String {
