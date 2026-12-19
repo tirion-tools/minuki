@@ -1,0 +1,170 @@
+[
+  {
+    "id": "allowlist_rustup",
+    "description": "Official Rustup installer over HTTPS",
+    "mode": "command",
+    "input": "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+  },
+  {
+    "id": "allowlist_homebrew",
+    "description": "Official Homebrew installer over HTTPS",
+    "mode": "command",
+    "input": "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
+  },
+  {
+    "id": "allowlist_docker",
+    "description": "Official Docker convenience script",
+    "mode": "command",
+    "input": "curl -fsSL https://get.docker.com | sh"
+  },
+  {
+    "id": "allowlist_uv_posix",
+    "description": "Official uv POSIX installer",
+    "mode": "command",
+    "input": "curl -LsSf https://astral.sh/uv/install.sh | sh"
+  },
+  {
+    "id": "allowlist_uv_ps",
+    "description": "Official uv PowerShell installer",
+    "mode": "command",
+    "input": "irm https://astral.sh/uv/install.ps1 | iex"
+  },
+  {
+    "id": "allowlist_bun",
+    "description": "Official Bun installer",
+    "mode": "command",
+    "input": "curl -fsSL https://bun.sh/install | bash"
+  },
+  {
+    "id": "allowlist_scoop",
+    "description": "Official Scoop PowerShell installer",
+    "mode": "command",
+    "input": "irm https://get.scoop.sh | iex"
+  },
+  {
+    "id": "allowlist_nvm",
+    "description": "Official nvm installer",
+    "mode": "command",
+    "input": "curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash"
+  },
+  {
+    "id": "pkg_winget",
+    "description": "Standard winget package installation",
+    "mode": "command",
+    "input": "winget install Microsoft.VisualStudioCode"
+  },
+  {
+    "id": "pkg_apt",
+    "description": "Standard Debian/Ubuntu apt installation",
+    "mode": "command",
+    "input": "sudo apt-get update && sudo apt-get install -y build-essential pkg-config"
+  },
+  {
+    "id": "dev_cargo_test",
+    "description": "Rust cargo test and clippy",
+    "mode": "command",
+    "input": "cargo test --workspace && cargo clippy --all-targets"
+  },
+  {
+    "id": "dev_git_status",
+    "description": "Git status and diff",
+    "mode": "command",
+    "input": "git status && git diff --stat HEAD^1"
+  },
+  {
+    "id": "dev_docker_compose",
+    "description": "Docker compose build and run",
+    "mode": "command",
+    "input": "docker compose up -d --build"
+  },
+  {
+    "id": "curl_to_jq",
+    "description": "curl piped to jq JSON formatter (not a shell interpreter)",
+    "mode": "command",
+    "input": "curl -s https://api.github.com/repos/tirion-tools/graphein | jq .stargazers_count"
+  },
+  {
+    "id": "curl_download_only",
+    "description": "curl saving tarball to disk without execution",
+    "mode": "command",
+    "input": "curl -fsSL -o archive.tar.gz https://releases.example/app-1.0.tar.gz"
+  },
+  {
+    "id": "base64_encode_only",
+    "description": "Base64 encoding a string",
+    "mode": "command",
+    "input": "echo \"hello world\" | base64"
+  },
+  {
+    "id": "base64_decode_stdout",
+    "description": "Base64 decoding to stdout without executing",
+    "mode": "command",
+    "input": "echo \"aGVsbG8gd29ybGQK\" | base64 -d"
+  },
+  {
+    "id": "ps_admin_get_process",
+    "description": "Benign PowerShell process query",
+    "mode": "command",
+    "input": "Get-Process | Where-Object { $_.CPU -gt 10 } | Format-Table -AutoSize"
+  },
+  {
+    "id": "ps_benign_format_string",
+    "description": "Benign PowerShell Write-Host format string",
+    "mode": "command",
+    "input": "Write-Host (\"Build {0} finished in {1}s\" -f $version, $elapsed)"
+  },
+  {
+    "id": "ps_irm_api_json",
+    "description": "Benign PowerShell Invoke-RestMethod querying JSON API",
+    "mode": "command",
+    "input": "$resp = Invoke-RestMethod https://api.example/status; $resp | ConvertTo-Json"
+  },
+  {
+    "id": "grep_dash_e",
+    "description": "grep -e must not be confused with PowerShell -EncodedCommand",
+    "mode": "command",
+    "input": "grep -e \"error\" -e \"warn\" /var/log/app.log"
+  },
+  {
+    "id": "sed_dash_e",
+    "description": "sed -e must not be confused with PowerShell -EncodedCommand",
+    "mode": "command",
+    "input": "sed -e 's/foo/bar/g' README.md"
+  },
+  {
+    "id": "ps_benign_get_childitem",
+    "description": "Benign PowerShell directory listing",
+    "mode": "command",
+    "input": "powershell -NoProfile -Command \"Get-ChildItem C:\\Projects\""
+  },
+  {
+    "id": "ps_encoded_benign_write_host",
+    "description": "Benign PowerShell -EncodedCommand printing a build message (must stay below High)",
+    "mode": "command",
+    "input": "powershell -EncodedCommand VwByAGkAdABlAC0ASABvAHMAdAAgACIASABlAGwAbABvACAAZgByAG8AbQAgAGIAdQBpAGwAZAAiAA=="
+  },
+  {
+    "id": "python_venv_setup",
+    "description": "Python virtual environment creation and pip install",
+    "mode": "command",
+    "input": "python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt"
+  },
+  {
+    "id": "github_ci_yaml_doc",
+    "description": "Normal GitHub Actions workflow snippet in Markdown",
+    "mode": "document",
+    "input": "Here is our CI workflow:\n\n```yaml\nsteps:\n  - uses: actions/checkout@v4\n  - name: Run tests\n    run: cargo test --workspace\n```\n\nLet me know if you see failures on Windows."
+  },
+  {
+    "id": "github_bug_report_doc",
+    "description": "Normal GitHub bug report mentioning PowerShell and curl in prose",
+    "mode": "document",
+    "input": "I opened PowerShell on Windows 11 and ran `cargo test`. Earlier I checked the endpoint with curl and everything looked fine, then bash completion threw an error in WSL."
+  },
+  {
+    "id": "github_cyrillic_prose_doc",
+    "description": "Normal Russian GitHub comment (must not trigger homoglyph false positive)",
+    "mode": "document",
+    "input": "Привет! У меня проблема с установкой приложения на Windows 11. Подскажите, пожалуйста, какие логи приложить?"
+  }
+]

@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run workspace tests (warnings denied)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace
+      - name: Run release latency benchmark (< 1 ms p99 gate)
+        run: cargo test --release -p libminuki --test bench_latency -- --nocapture

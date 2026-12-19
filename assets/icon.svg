@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Tirion Minuki">
+  <title>Tirion Minuki</title>
+  <rect width="1024" height="1024" rx="143" fill="#0f1c2e"/>
+  <path d="M336 392 L208 696 A304 92 0 0 0 816 696 L688 392" fill="none" stroke="#f5f1e8" stroke-width="54" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M336 286 L336 392 A176 58 0 0 0 688 392 L688 286" fill="none" stroke="#f5f1e8" stroke-width="54" stroke-linejoin="round"/>
+  <ellipse cx="512" cy="286" rx="176" ry="58" fill="#0f1c2e" stroke="#f5f1e8" stroke-width="54"/>
+  <ellipse cx="512" cy="286" rx="108" ry="30" fill="#d4a857"/>
+</svg>

@@ -1,0 +1,1157 @@
+use crate::deobfuscate::deobfuscate;
+use crate::types::{
+    ExtractedUrl, Finding, InspectConfig, ObfuscationKind, Report, RuleId, Severity,
+    UrlClassification,
+};
+use crate::unicode::normalize_unicode;
+use crate::urls::{defang_host, extract_urls};
+
+const MAX_SNIPPETS: usize = 32;
+
+/// Primary entry point used by `libminuki::inspect` and `inspect_with_config`.
+pub(crate) fn run_inspection(input: &str, raw_cfg: &InspectConfig) -> Report {
+    let cfg = raw_cfg.clamped();
+    let norm = normalize_unicode(input, cfg.max_input_bytes);
+
+    if cfg.document_mode {
+        run_document_inspection(&norm.text, norm.truncated, &norm.signals, &cfg)
+    } else {
+        run_command_inspection(&norm.text, norm.truncated, &norm.signals, &cfg, None)
+    }
+}
+
+fn run_document_inspection(
+    text: &str,
+    truncated: bool,
+    unicode_signals: &[ObfuscationKind],
+    cfg: &InspectConfig,
+) -> Report {
+    let r4_lure = detect_clickfix_lure(text);
+    let snippets = extract_document_snippets(text);
+
+    if snippets.is_empty() {
+        // No code blocks or command lines: evaluate prose only for R4 / standalone inline payloads
+        return run_command_inspection(text, truncated, unicode_signals, cfg, r4_lure);
+    }
+
+    let mut worst_severity = Severity::Info;
+    let mut best_deobfuscated = text.to_string();
+    let mut all_decoded = Vec::new();
+    let mut all_urls: Vec<ExtractedUrl> = Vec::new();
+    let mut all_obf: Vec<ObfuscationKind> = unicode_signals.to_vec();
+    let mut all_findings: Vec<Finding> = Vec::new();
+    let mut max_rounds = 1usize;
+
+    for snippet in snippets.into_iter().take(MAX_SNIPPETS) {
+        let sub = run_command_inspection(&snippet, false, &[], cfg, r4_lure.clone());
+        max_rounds = max_rounds.max(sub.rounds);
+
+        if sub.severity > worst_severity
+            || (sub.severity == worst_severity && !sub.obfuscations.is_empty() && all_obf.is_empty())
+        {
+            worst_severity = sub.severity;
+            best_deobfuscated = sub.deobfuscated.clone();
+        }
+        for d in sub.decoded_payloads {
+            if !all_decoded.contains(&d) {
+                all_decoded.push(d);
+            }
+        }
+        for u in sub.extracted_urls {
+            if !all_urls.iter().any(|x| x.normalized == u.normalized) {
+                all_urls.push(u);
+            }
+        }
+        for o in sub.obfuscations {
+            if !all_obf.contains(&o) {
+                all_obf.push(o);
+            }
+        }
+        for f in sub.findings {
+            if let Some(existing) = all_findings.iter_mut().find(|e| e.rule == f.rule) {
+                if f.severity > existing.severity {
+                    *existing = f;
+                }
+            } else {
+                all_findings.push(f);
+            }
+        }
+    }
+
+    // If R4 lure was found in surrounding prose and no snippet produced a finding yet, surface R4
+    if let Some(lure_detail) = &r4_lure {
+        if !all_findings.iter().any(|f| f.rule == RuleId::R4) {
+            let sev = if worst_severity >= Severity::High {
+                Severity::Critical
+            } else {
+                Severity::Medium
+            };
+            worst_severity = worst_severity.max(sev);
+            all_findings.push(Finding {
+                rule: RuleId::R4,
+                severity: sev,
+                summary: "Surrounded by ClickFix / Run-box social engineering instructions."
+                    .to_string(),
+                detail: lure_detail.clone(),
+            });
+        }
+    }
+
+    let summary = build_plain_summary(worst_severity, &all_findings, &all_urls, &all_obf);
+
+    Report {
+        severity: worst_severity,
+        summary,
+        original: text.to_string(),
+        deobfuscated: best_deobfuscated,
+        decoded_payloads: all_decoded,
+        extracted_urls: all_urls,
+        obfuscations: all_obf,
+        findings: all_findings,
+        rounds: max_rounds,
+        truncated,
+    }
+}
+
+fn run_command_inspection(
+    text: &str,
+    truncated: bool,
+    unicode_signals: &[ObfuscationKind],
+    cfg: &InspectConfig,
+    external_lure: Option<String>,
+) -> Report {
+    let deob = deobfuscate(text, cfg);
+
+    let mut obfuscations: Vec<ObfuscationKind> = unicode_signals.to_vec();
+    for sig in &deob.signals {
+        if !obfuscations.contains(sig) {
+            obfuscations.push(*sig);
+        }
+    }
+
+    // Combine deobfuscated text + decoded payloads for URL extraction and rule evaluation
+    let mut analysis_corpus = deob.text.clone();
+    for payload in &deob.decoded_payloads {
+        if !analysis_corpus.contains(payload.as_str()) {
+            analysis_corpus.push('\n');
+            analysis_corpus.push_str(payload);
+        }
+    }
+
+    let extracted_urls = extract_urls(&analysis_corpus);
+    let signals = analyze_primitives(&analysis_corpus, &extracted_urls);
+    let lure_detail = external_lure.or_else(|| detect_clickfix_lure(text));
+
+    let mut findings: Vec<Finding> = Vec::new();
+    let has_obfuscation = !obfuscations.is_empty();
+    let has_strong_obfuscation = obfuscations.iter().any(|o| {
+        !matches!(o, ObfuscationKind::StringConcat)
+            || (signals.has_download && signals.has_exec)
+    });
+
+    // Check allowlist eligibility: ALL extracted URLs must be allowlisted, no obfuscation, no evasion flags, no R5 tampering, no R4 lure
+    let all_urls_allowlisted = !extracted_urls.is_empty()
+        && extracted_urls
+            .iter()
+            .all(|u| u.classification == UrlClassification::Allowlisted);
+
+    // ------------------------------------------------------------------------
+    // Rule R1: Obfuscated download-and-execute (Critical)
+    // ------------------------------------------------------------------------
+    if signals.has_download && signals.has_exec && has_obfuscation && has_strong_obfuscation {
+        let hosts = format_defanged_hosts(&extracted_urls);
+        let techniques: Vec<&str> = obfuscations.iter().map(|o| o.label()).collect();
+        let summary = if hosts.is_empty() {
+            "Obfuscated command downloads and executes remote code.".to_string()
+        } else {
+            format!(
+                "Obfuscated command downloads and executes remote code from {}.",
+                hosts
+            )
+        };
+        findings.push(Finding {
+            rule: RuleId::R1,
+            severity: Severity::Critical,
+            summary,
+            detail: format!(
+                "Detected obfuscation ({}) combined with download ({}) and execution ({}).",
+                techniques.join(", "),
+                signals.download_hits.join(", "),
+                signals.exec_hits.join(", "),
+            ),
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // Rule R2: Encoded shell execution (Critical when malicious)
+    // ------------------------------------------------------------------------
+    if deob.saw_ps_encoded_command || obfuscations.contains(&ObfuscationKind::EncodedCommand) {
+        let decoded_malicious = signals.has_download
+            || signals.has_defender_tamper
+            || signals.has_credential_access
+            || signals.has_exfil
+            || signals.has_evasion_flags
+            || signals.has_exec_inside_decoded(&deob.decoded_payloads);
+
+        if decoded_malicious {
+            let hosts = format_defanged_hosts(&extracted_urls);
+            let summary = if !hosts.is_empty() {
+                format!(
+                    "Encoded PowerShell command downloads or runs hidden code from {}.",
+                    hosts
+                )
+            } else {
+                "Encoded PowerShell command executes hidden or high-risk actions.".to_string()
+            };
+            findings.push(Finding {
+                rule: RuleId::R2,
+                severity: Severity::Critical,
+                summary,
+                detail: format!(
+                    "PowerShell -EncodedCommand decoded payload with suspicious indicators (download={}, evasion_flags={}, security_tamper={}).",
+                    signals.has_download,
+                    signals.has_evasion_flags,
+                    signals.has_defender_tamper || signals.has_credential_access
+                ),
+            });
+        } else if signals.has_evasion_flags {
+            findings.push(Finding {
+                rule: RuleId::R2,
+                severity: Severity::High,
+                summary: "Encoded PowerShell command runs with hidden window or policy bypass."
+                    .to_string(),
+                detail: "Detected PowerShell -EncodedCommand paired with evasion flags."
+                    .to_string(),
+            });
+        } else {
+            findings.push(Finding {
+                rule: RuleId::R2,
+                severity: Severity::Medium,
+                summary: "PowerShell runs a Base64-encoded command (decoded payload appears benign)."
+                    .to_string(),
+                detail: "Decoded PowerShell -EncodedCommand did not match download or tampering primitives."
+                    .to_string(),
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Rule R3: Unobfuscated download-and-execute from untrusted host (High)
+    // ------------------------------------------------------------------------
+    let already_r1 = findings.iter().any(|f| f.rule == RuleId::R1);
+    let already_r2_critical = findings
+        .iter()
+        .any(|f| f.rule == RuleId::R2 && f.severity == Severity::Critical);
+    if signals.has_download && signals.has_exec && !already_r1 && !already_r2_critical {
+        let allowlisted_clean = all_urls_allowlisted
+            && !has_obfuscation
+            && !signals.has_evasion_flags
+            && !signals.has_defender_tamper
+            && !signals.has_credential_access
+            && lure_detail.is_none();
+
+        if !allowlisted_clean {
+            let hosts = format_defanged_hosts(&extracted_urls);
+            let extra_risk = describe_url_risks(&extracted_urls);
+            let sev = if lure_detail.is_some() || signals.has_evasion_flags {
+                Severity::Critical
+            } else {
+                Severity::High
+            };
+            let summary = if hosts.is_empty() {
+                "Command downloads and runs code from an unverified source.".to_string()
+            } else {
+                format!(
+                    "Command downloads and runs code from {} without verifying the source.",
+                    hosts
+                )
+            };
+            findings.push(Finding {
+                rule: RuleId::R3,
+                severity: sev,
+                summary,
+                detail: format!(
+                    "Download ({}) chained to execution ({}){}.",
+                    signals.download_hits.join(", "),
+                    signals.exec_hits.join(", "),
+                    extra_risk,
+                ),
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Rule R5: Credential / wallet / Defender-tampering primitives (High/Critical)
+    // ------------------------------------------------------------------------
+    if signals.has_defender_tamper
+        || signals.has_credential_access
+        || (signals.has_exfil && (signals.has_credential_access || signals.has_webhook_url))
+    {
+        let mut reasons = Vec::new();
+        if signals.has_defender_tamper {
+            reasons.push("disables or excludes antivirus/AMSI protections");
+        }
+        if signals.has_credential_access {
+            reasons.push("targets browser credentials, SSH/cloud keys, or crypto wallets");
+        }
+        if signals.has_exfil || signals.has_webhook_url {
+            reasons.push("sends local data to an external endpoint or webhook");
+        }
+        let sev = if has_obfuscation
+            || (signals.has_credential_access && (signals.has_exfil || signals.has_webhook_url))
+            || (signals.has_defender_tamper && signals.has_download)
+        {
+            Severity::Critical
+        } else {
+            Severity::High
+        };
+        findings.push(Finding {
+            rule: RuleId::R5,
+            severity: sev,
+            summary: format!("Command {}.", reasons.join(" and ")),
+            detail: format!("Matched security/credential primitives: {}.", signals.r5_hits.join(", ")),
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // Rule R4: ClickFix / Run-box social engineering lure framing
+    // ------------------------------------------------------------------------
+    if let Some(detail) = lure_detail {
+        let has_cmd_threat = findings
+            .iter()
+            .any(|f| matches!(f.rule, RuleId::R1 | RuleId::R2 | RuleId::R3 | RuleId::R5) && f.severity >= Severity::High);
+        let sev = if has_cmd_threat {
+            Severity::Critical
+        } else {
+            Severity::Medium
+        };
+        findings.push(Finding {
+            rule: RuleId::R4,
+            severity: sev,
+            summary: "Contains ClickFix / Run-box copy-paste instructions commonly used in malware lures."
+                .to_string(),
+            detail,
+        });
+    }
+
+    // Also surface standalone bidi override / invisible char tricks even without download+exec
+    if findings.is_empty() && obfuscations.contains(&ObfuscationKind::BidiOverride) {
+        findings.push(Finding {
+            rule: RuleId::R1,
+            severity: Severity::Medium,
+            summary: "Text contains hidden Unicode bidirectional override characters that can disguise commands."
+                .to_string(),
+            detail: "Detected Unicode bidi control characters (e.g., RLO U+202E).".to_string(),
+        });
+    }
+
+    let severity = findings
+        .iter()
+        .map(|f| f.severity)
+        .max()
+        .unwrap_or(Severity::Info);
+
+    let summary = build_plain_summary(severity, &findings, &extracted_urls, &obfuscations);
+
+    Report {
+        severity,
+        summary,
+        original: text.to_string(),
+        deobfuscated: deob.text,
+        decoded_payloads: deob.decoded_payloads,
+        extracted_urls,
+        obfuscations,
+        findings,
+        rounds: deob.rounds,
+        truncated,
+    }
+}
+
+// ============================================================================
+// Primitive Detection
+// ============================================================================
+
+#[derive(Debug, Default)]
+struct PrimitiveSignals {
+    has_download: bool,
+    has_exec: bool,
+    has_evasion_flags: bool,
+    has_defender_tamper: bool,
+    has_credential_access: bool,
+    has_exfil: bool,
+    has_webhook_url: bool,
+    download_hits: Vec<&'static str>,
+    exec_hits: Vec<&'static str>,
+    r5_hits: Vec<&'static str>,
+}
+
+impl PrimitiveSignals {
+    fn has_exec_inside_decoded(&self, decoded: &[String]) -> bool {
+        decoded.iter().any(|d| {
+            let l = d.to_ascii_lowercase();
+            has_word(&l, "iex")
+                || l.contains("invoke-expression")
+                || has_word(&l, "start-process")
+                || has_word(&l, "mshta")
+                || l.contains("downloadstring")
+                || l.contains("downloadfile")
+        })
+    }
+}
+
+fn push_hit(vec: &mut Vec<&'static str>, label: &'static str) {
+    if !vec.contains(&label) {
+        vec.push(label);
+    }
+}
+
+fn analyze_primitives(text: &str, urls: &[ExtractedUrl]) -> PrimitiveSignals {
+    let mut sig = PrimitiveSignals::default();
+    let lower = text.to_ascii_lowercase();
+
+    // --- Download primitives ---
+    let ps_downloads = [
+        ("irm", "irm"),
+        ("iwr", "iwr"),
+        ("invoke-restmethod", "Invoke-RestMethod"),
+        ("invoke-webrequest", "Invoke-WebRequest"),
+        ("start-bitstransfer", "Start-BitsTransfer"),
+    ];
+    for (kw, label) in ps_downloads {
+        if has_word(&lower, kw) {
+            sig.has_download = true;
+            push_hit(&mut sig.download_hits, label);
+        }
+    }
+
+    for (sub, label) in [
+        ("downloadstring", "Net.WebClient.DownloadString"),
+        ("downloadfile", "Net.WebClient.DownloadFile"),
+        ("downloaddata", "Net.WebClient.DownloadData"),
+        ("net.webclient", "Net.WebClient"),
+        ("/dev/tcp/", "/dev/tcp"),
+        ("urllib.request.urlopen", "python urllib"),
+        ("urllib2.urlopen", "python urllib2"),
+        ("requests.get(", "python requests.get"),
+    ] {
+        if lower.contains(sub) {
+            sig.has_download = true;
+            push_hit(&mut sig.download_hits, label);
+        }
+    }
+
+    for (kw, label) in [
+        ("curl", "curl"),
+        ("curl.exe", "curl.exe"),
+        ("wget", "wget"),
+        ("wget.exe", "wget.exe"),
+    ] {
+        if has_word(&lower, kw) {
+            sig.has_download = true;
+            push_hit(&mut sig.download_hits, label);
+        }
+    }
+
+    // LOLBins: self-executing download+exec
+    if (has_word(&lower, "mshta") || has_word(&lower, "mshta.exe"))
+        && (!urls.is_empty()
+            || lower.contains("http")
+            || lower.contains("javascript:")
+            || lower.contains("vbscript:"))
+    {
+        sig.has_download = true;
+        sig.has_exec = true;
+        push_hit(&mut sig.download_hits, "mshta");
+        push_hit(&mut sig.exec_hits, "mshta");
+    }
+
+    if (has_word(&lower, "regsvr32") || has_word(&lower, "regsvr32.exe"))
+        && (lower.contains("/i:http")
+            || lower.contains("-i:http")
+            || (!urls.is_empty() && (lower.contains("/i:") || lower.contains("scrobj.dll"))))
+    {
+        sig.has_download = true;
+        sig.has_exec = true;
+        push_hit(&mut sig.download_hits, "regsvr32");
+        push_hit(&mut sig.exec_hits, "regsvr32");
+    }
+
+    if (has_word(&lower, "msiexec") || has_word(&lower, "msiexec.exe")) && !urls.is_empty() {
+        sig.has_download = true;
+        sig.has_exec = true;
+        push_hit(&mut sig.download_hits, "msiexec");
+        push_hit(&mut sig.exec_hits, "msiexec");
+    }
+
+    if (has_word(&lower, "certutil") || has_word(&lower, "certutil.exe"))
+        && (lower.contains("-urlcache") || lower.contains("/urlcache") || !urls.is_empty())
+    {
+        sig.has_download = true;
+        push_hit(&mut sig.download_hits, "certutil");
+    }
+
+    if (has_word(&lower, "bitsadmin") || has_word(&lower, "bitsadmin.exe"))
+        && (lower.contains("/transfer") || lower.contains("-transfer") || !urls.is_empty())
+    {
+        sig.has_download = true;
+        push_hit(&mut sig.download_hits, "bitsadmin");
+    }
+
+    // --- Execution primitives ---
+    let ps_execs = [
+        ("iex", "iex"),
+        ("invoke-expression", "Invoke-Expression"),
+        ("icm", "Invoke-Command"),
+        ("invoke-command", "Invoke-Command"),
+        ("start-process", "Start-Process"),
+        ("saps", "Start-Process"),
+        ("wscript", "wscript"),
+        ("wscript.exe", "wscript"),
+        ("cscript", "cscript"),
+        ("cscript.exe", "cscript"),
+    ];
+    for (kw, label) in ps_execs {
+        if has_word(&lower, kw) {
+            sig.has_exec = true;
+            push_hit(&mut sig.exec_hits, label);
+        }
+    }
+
+    // PowerShell call operator `& (irm ...)` or `. (irm ...)`
+    if lower.contains("& (") || lower.contains("&(") {
+        if sig.has_download {
+            sig.has_exec = true;
+            push_hit(&mut sig.exec_hits, "PowerShell call operator &");
+        }
+    }
+
+    // Pipe into interpreter (`| sh`, `| bash`, `| python3`, `| cmd`, `| powershell`, `| sudo sh`)
+    if let Some(interp) = detect_pipe_to_interpreter(&lower) {
+        sig.has_exec = true;
+        push_hit(&mut sig.exec_hits, interp);
+    }
+
+    // Shell `-c` / `eval` / `source <(...)` wrapping download
+    if has_shell_eval_or_subshell(&lower) {
+        sig.has_exec = true;
+        push_hit(&mut sig.exec_hits, "shell eval/subshell");
+    }
+
+    // Download-then-execute chains (`certutil ... a.exe && a.exe`, `curl -o x ... && chmod +x x && ./x`, `&& start ...`)
+    if sig.has_download && has_chained_file_exec(&lower) {
+        sig.has_exec = true;
+        push_hit(&mut sig.exec_hits, "chained binary/script execution");
+    }
+
+    // `cmd /c` / `cmd.exe /c`
+    if (has_word(&lower, "cmd") || has_word(&lower, "cmd.exe"))
+        && (lower.contains(" /c ") || lower.contains(" /c\"") || lower.contains(" /k "))
+    {
+        sig.has_exec = true;
+        push_hit(&mut sig.exec_hits, "cmd /c");
+    }
+
+    // `rundll32` with javascript/vbscript or URL
+    if (has_word(&lower, "rundll32") || has_word(&lower, "rundll32.exe"))
+        && (lower.contains("javascript:") || lower.contains("vbscript:") || !urls.is_empty())
+    {
+        sig.has_exec = true;
+        push_hit(&mut sig.exec_hits, "rundll32");
+    }
+
+    // --- Evasion flags ---
+    for flag in [
+        "-windowstyle hidden",
+        "-windowstyle h",
+        "-w hidden",
+        "-w h ",
+        "-win hidden",
+        "-ep bypass",
+        "-exec bypass",
+        "-executionpolicy bypass",
+        "-executionpolicy unrestricted",
+    ] {
+        if lower.contains(flag) {
+            sig.has_evasion_flags = true;
+        }
+    }
+    if lower.ends_with("-w h") {
+        sig.has_evasion_flags = true;
+    }
+
+    // --- R5: Defender / AMSI tampering ---
+    for (pat, label) in [
+        ("add-mppreference", "Add-MpPreference"),
+        ("set-mppreference", "Set-MpPreference"),
+        ("amsiinitfailed", "AMSI bypass (amsiInitFailed)"),
+        ("amsiutils", "AMSI bypass (AmsiUtils)"),
+        ("sc stop windefend", "stop Windows Defender"),
+        ("sc config windefend", "disable Windows Defender"),
+        ("net stop windefend", "stop Windows Defender"),
+        ("disablerealtimemonitoring", "DisableRealtimeMonitoring"),
+    ] {
+        if lower.contains(pat) {
+            sig.has_defender_tamper = true;
+            push_hit(&mut sig.r5_hits, label);
+        }
+    }
+
+    // --- R5: Browser credentials / crypto wallets / SSH-cloud keys ---
+    let mut cred_hits = 0usize;
+    for (pat, label) in [
+        ("login data", "browser Login Data"),
+        ("local state", "browser Local State"),
+        ("web data", "browser Web Data"),
+        ("logins.json", "Firefox logins.json"),
+        ("key4.db", "Firefox key4.db"),
+        ("wallet.dat", "crypto wallet.dat"),
+        ("exodus.wallet", "Exodus wallet"),
+        ("electrum/wallets", "Electrum wallet"),
+        ("metamask", "MetaMask wallet"),
+        (".aws/credentials", "AWS credentials"),
+        (".ssh/id_rsa", "SSH private key"),
+        (".ssh/id_ed25519", "SSH private key"),
+    ] {
+        if lower.contains(pat) {
+            cred_hits += 1;
+            push_hit(&mut sig.r5_hits, label);
+        }
+    }
+    if cred_hits >= 1 {
+        sig.has_credential_access = true;
+    }
+
+    // --- R5: Exfiltration / Webhook sinks ---
+    if urls
+        .iter()
+        .any(|u| u.classification == UrlClassification::WebhookSink)
+    {
+        sig.has_webhook_url = true;
+        sig.has_exfil = true;
+        push_hit(&mut sig.r5_hits, "webhook/bot exfiltration endpoint");
+    }
+    if (lower.contains("-method post") || lower.contains("-x post") || lower.contains("--data-binary @") || lower.contains("-d @") || lower.contains("-f \"file=@") || lower.contains("-f file=@"))
+        && (sig.has_credential_access || sig.has_webhook_url)
+    {
+        sig.has_exfil = true;
+        push_hit(&mut sig.r5_hits, "HTTP POST data upload");
+    }
+
+    sig
+}
+
+fn detect_pipe_to_interpreter(lower: &str) -> Option<&'static str> {
+    let mut search = lower;
+    while let Some(pipe_idx) = search.find('|') {
+        let after = search[pipe_idx + 1..].trim_start();
+        // Skip `||` boolean OR
+        if after.starts_with('|') {
+            search = &search[pipe_idx + 2..];
+            continue;
+        }
+        let mut tokens = after.split_whitespace();
+        let Some(mut first) = tokens.next() else {
+            break;
+        };
+        // Skip leading `sudo` / `doas` / `env` and their short flags (`sudo -E sh`, `env bash`)
+        while matches!(first, "sudo" | "doas" | "env" | "/usr/bin/env") {
+            let Some(next) = tokens.next() else { break };
+            if next.starts_with('-') {
+                first = tokens.next().unwrap_or("");
+            } else {
+                first = next;
+            }
+        }
+        // Strip leading path (`/bin/bash` -> `bash`) and trailing punctuation
+        let base = first
+            .rsplit('/')
+            .next()
+            .unwrap_or(first)
+            .trim_matches(|c| matches!(c, '"' | '\'' | ';' | ')' | '}'));
+
+        let matched = match base {
+            "sh" => Some("sh"),
+            "bash" => Some("bash"),
+            "zsh" => Some("zsh"),
+            "dash" => Some("dash"),
+            "ksh" => Some("ksh"),
+            "ash" => Some("ash"),
+            "python" | "python3" => Some("python"),
+            "perl" => Some("perl"),
+            "ruby" => Some("ruby"),
+            "node" => Some("node"),
+            "cmd" | "cmd.exe" => Some("cmd"),
+            "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => Some("powershell"),
+            "iex" | "invoke-expression" => Some("iex"),
+            _ => None,
+        };
+        if matched.is_some() {
+            return matched;
+        }
+        search = &search[pipe_idx + 1..];
+    }
+    None
+}
+
+fn has_shell_eval_or_subshell(lower: &str) -> bool {
+    // `bash -c "$(curl ...)"`, `/bin/bash -c "$(curl ...)"`, `sh -c "$(wget ...)"`
+    let has_c_exec = (lower.contains("bash -c")
+        || lower.contains("sh -c")
+        || lower.contains("zsh -c"))
+        && (lower.contains("$(") || lower.contains('`'));
+    let has_eval = has_word(lower, "eval") && (lower.contains("$(") || lower.contains('`'));
+    let has_proc_sub = (lower.contains("source <(") || lower.contains(". <("))
+        && (lower.contains("curl") || lower.contains("wget"));
+    has_c_exec || has_eval || has_proc_sub
+}
+
+fn has_chained_file_exec(lower: &str) -> bool {
+    if lower.contains("chmod +x") || lower.contains("chmod 755") || lower.contains("chmod 777") {
+        return true;
+    }
+    for sep in ["&&", ";", "&"] {
+        if let Some(pos) = lower.find(sep) {
+            let after = lower[pos + sep.len()..].trim_start();
+            if after.starts_with("./")
+                || after.starts_with(".\\")
+                || after.starts_with("sh ")
+                || after.starts_with("bash ")
+                || after.starts_with("python")
+                || after.starts_with("start ")
+                || after.starts_with("cmd ")
+                || after.ends_with(".exe")
+                || after.contains(".exe ")
+                || after.contains(".ps1")
+                || after.contains(".bat")
+                || after.contains(".vbs")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect ClickFix / Run-box social engineering lure framing (`R4`).
+fn detect_clickfix_lure(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+
+    let has_win_r = lower.contains("win+r")
+        || lower.contains("win + r")
+        || lower.contains("windows+r")
+        || lower.contains("windows + r")
+        || lower.contains("windows key + r")
+        || lower.contains("⊞ + r")
+        || lower.contains("⊞+r")
+        || lower.contains("win+x")
+        || lower.contains("win + x")
+        || lower.contains("windows+x")
+        || lower.contains("windows + x");
+
+    let has_paste_enter = (lower.contains("ctrl+v")
+        || lower.contains("ctrl + v")
+        || lower.contains("paste"))
+        && (lower.contains("enter") || lower.contains("return") || lower.contains("run"));
+
+    let has_imperative_shell = lower.contains("open powershell")
+        || lower.contains("open windows powershell")
+        || lower.contains("open terminal")
+        || lower.contains("open command prompt")
+        || lower.contains("open the run dialog")
+        || lower.contains("press win")
+        || lower.contains("press windows");
+
+    let has_lure_pretext = lower.contains("verify you are human")
+        || lower.contains("human verification")
+        || lower.contains("complete the captcha")
+        || lower.contains("cloudflare")
+        || lower.contains("to fix this")
+        || lower.contains("quick fix")
+        || lower.contains("paste this command")
+        || lower.contains("paste the following")
+        || lower.contains("run this command in powershell")
+        || lower.contains("run the following command");
+
+    if has_win_r && (has_paste_enter || has_imperative_shell || has_lure_pretext) {
+        return Some(
+            "Detected Win+R / Win+X Run-box copy-paste instructions (ClickFix pattern)."
+                .to_string(),
+        );
+    }
+    if has_imperative_shell && has_paste_enter && has_lure_pretext {
+        return Some(
+            "Detected imperative shell copy-paste instructions with lure framing.".to_string(),
+        );
+    }
+    None
+}
+
+/// Extract fenced code blocks, inline code spans, and command-looking lines from Markdown/prose.
+fn extract_document_snippets(text: &str) -> Vec<String> {
+    let mut snippets = Vec::new();
+    let mut in_fence = false;
+    let mut fence_buf = String::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            if in_fence {
+                let block = fence_buf.trim().to_string();
+                if !block.is_empty() && !snippets.contains(&block) {
+                    snippets.push(block);
+                }
+                fence_buf.clear();
+                in_fence = false;
+            } else {
+                in_fence = true;
+            }
+            continue;
+        }
+        if in_fence {
+            fence_buf.push_str(line);
+            fence_buf.push('\n');
+        }
+    }
+    if in_fence {
+        let block = fence_buf.trim().to_string();
+        if !block.is_empty() && !snippets.contains(&block) {
+            snippets.push(block);
+        }
+    }
+
+    // Inline code spans (`...`) outside fenced blocks.
+    // Only treat backticks bounded by non-alphanumeric characters as Markdown delimiters so
+    // PowerShell intra-word backtick evasion (e.g. `i`e`x (i`r`m ...)`) is not fragmented.
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        if rest[start..].starts_with("```") {
+            let after_open = &rest[start + 3..];
+            if let Some(close) = after_open.find("```") {
+                rest = &after_open[close + 3..];
+                continue;
+            } else {
+                break;
+            }
+        }
+        let prev_is_alnum = rest[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        if prev_is_alnum {
+            rest = &rest[start + 1..];
+            continue;
+        }
+
+        let after = &rest[start + 1..];
+        let mut search_pos = 0usize;
+        let mut matched_end = None;
+        while let Some(rel) = after[search_pos..].find('`') {
+            let candidate = search_pos + rel;
+            if after[..candidate].contains('\n') {
+                break;
+            }
+            let next_is_alnum = after[candidate + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            if !next_is_alnum {
+                matched_end = Some(candidate);
+                break;
+            }
+            search_pos = candidate + 1;
+        }
+
+        if let Some(end) = matched_end {
+            let span = after[..end].trim();
+            if span.len() >= 6 && !snippets.iter().any(|s| s == span) {
+                snippets.push(span.to_string());
+            }
+            rest = &after[end + 1..];
+        } else {
+            rest = after;
+        }
+    }
+
+    // Standalone command-looking lines outside code fences (stripping Markdown list/quote prefixes
+    // and checking an escape-stripped probe so backtick/caret evasion outside fences is still caught).
+    let mut inside_fence = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            inside_fence = !inside_fence;
+            continue;
+        }
+        if inside_fence || t.len() < 8 {
+            continue;
+        }
+        let cleaned = strip_markdown_line_prefix(t);
+        if cleaned.len() < 8 {
+            continue;
+        }
+
+        let candidate = if line_looks_like_command(cleaned) {
+            Some(cleaned)
+        } else if let Some((label, after_colon)) = cleaned.split_once(':') {
+            let after = after_colon.trim();
+            if label.len() <= 28 && after.len() >= 8 && line_looks_like_command(after) {
+                Some(after)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(cmd_line) = candidate {
+            if !snippets.iter().any(|s| s == cmd_line) {
+                snippets.push(cmd_line.to_string());
+            }
+        }
+    }
+
+    snippets
+}
+
+/// Strip leading Markdown blockquotes (`>`), list markers (`-`, `*`, `+`, `1.`, `1)`),
+/// and common shell prompt prefixes (`$ `, `PS> `) from a line.
+fn strip_markdown_line_prefix(mut line: &str) -> &str {
+    loop {
+        line = line.trim_start();
+        if let Some(rest) = line.strip_prefix('>') {
+            line = rest;
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+            .or_else(|| line.strip_prefix("$ "))
+        {
+            line = rest;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("PS> ").or_else(|| line.strip_prefix("ps> ")) {
+            line = rest;
+            continue;
+        }
+        // Ordered list marker like `1. ` or `12) `
+        let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && digits <= 4 && line.len() > digits + 1 {
+            let after_digits = &line[digits..];
+            if let Some(rest) = after_digits
+                .strip_prefix(". ")
+                .or_else(|| after_digits.strip_prefix(") "))
+            {
+                line = rest;
+                continue;
+            }
+        }
+        break;
+    }
+    line.trim()
+}
+
+/// Lightweight probe used only to decide whether a non-fenced Markdown line should be handed
+/// to the full `run_command_inspection` pipeline.
+fn line_looks_like_command(line: &str) -> bool {
+    // Strip common inline obfuscation characters for detection probing only (original line is kept).
+    let mut probe = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '`' || ch == '^' {
+            i += 1;
+            continue;
+        }
+        if i + 1 < chars.len()
+            && ((ch == '"' && chars[i + 1] == '"') || (ch == '\'' && chars[i + 1] == '\''))
+        {
+            i += 2;
+            continue;
+        }
+        if ch == '\\' && i + 1 < chars.len() && chars[i + 1].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        probe.push(ch.to_ascii_lowercase());
+        i += 1;
+    }
+
+    let l = probe.trim();
+    l.starts_with("iex ")
+        || l.starts_with("iex(")
+        || l.starts_with("irm ")
+        || l.starts_with("iwr ")
+        || l.starts_with("powershell")
+        || l.starts_with("pwsh")
+        || l.starts_with("curl ")
+        || l.starts_with("wget ")
+        || l.starts_with("mshta ")
+        || l.starts_with("certutil ")
+        || l.starts_with("bitsadmin ")
+        || l.starts_with("regsvr32 ")
+        || l.starts_with("cmd ")
+        || l.starts_with("echo ")
+        || l.contains("iex (")
+        || l.contains("iex(")
+        || l.contains("invoke-expression")
+        || l.contains("invoke-restmethod")
+        || l.contains("invoke-webrequest")
+        || l.contains("frombase64string")
+        || l.contains("downloadstring")
+        || l.contains("downloadfile")
+        || l.contains("add-mppreference")
+        || l.contains("mshta ")
+        || l.contains("certutil ")
+        || l.contains("| sh")
+        || l.contains("| bash")
+        || l.contains("| zsh")
+        || l.contains("| iex")
+        || l.contains("-encodedcommand")
+        || l.contains("-enc ")
+}
+
+fn has_word(lower: &str, word: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let wlen = word.len();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(word) {
+        let abs = pos + rel;
+        let left_ok = abs == 0 || !is_word_byte(bytes[abs - 1]);
+        let right_idx = abs + wlen;
+        let right_ok = right_idx == bytes.len() || !is_word_byte(bytes[right_idx]);
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = abs + 1;
+    }
+    false
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn format_defanged_hosts(urls: &[ExtractedUrl]) -> String {
+    let mut hosts: Vec<String> = Vec::new();
+    for u in urls {
+        let d = defang_host(&u.host);
+        if !hosts.contains(&d) {
+            hosts.push(d);
+        }
+    }
+    hosts.join(", ")
+}
+
+fn describe_url_risks(urls: &[ExtractedUrl]) -> String {
+    let mut tags = Vec::new();
+    for u in urls {
+        match u.classification {
+            UrlClassification::RawIp => {
+                if !tags.contains(&"raw IP address") {
+                    tags.push("raw IP address");
+                }
+            }
+            UrlClassification::UrlShortener => {
+                if !tags.contains(&"URL shortener") {
+                    tags.push("URL shortener");
+                }
+            }
+            UrlClassification::PasteOrRawHost => {
+                if !tags.contains(&"paste/raw file host") {
+                    tags.push("paste/raw file host");
+                }
+            }
+            UrlClassification::WebhookSink => {
+                if !tags.contains(&"webhook/bot endpoint") {
+                    tags.push("webhook/bot endpoint");
+                }
+            }
+            UrlClassification::Untrusted | UrlClassification::Allowlisted => {}
+        }
+    }
+    if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" targeting {}", tags.join(", "))
+    }
+}
+
+fn build_plain_summary(
+    severity: Severity,
+    findings: &[Finding],
+    urls: &[ExtractedUrl],
+    obfuscations: &[ObfuscationKind],
+) -> String {
+    if findings.is_empty() {
+        if !urls.is_empty()
+            && urls
+                .iter()
+                .all(|u| u.classification == UrlClassification::Allowlisted)
+        {
+            return format!(
+                "This command appears to be an official installer from {}.",
+                format_defanged_hosts(urls)
+            );
+        }
+        return "No suspicious download-and-execute patterns detected.".to_string();
+    }
+
+    let hosts = format_defanged_hosts(urls);
+    if findings.iter().any(|f| f.rule == RuleId::R1) {
+        if hosts.is_empty() {
+            return "This command uses obfuscation to hide its intent, then downloads and runs remote code."
+                .to_string();
+        }
+        return format!(
+            "This command uses obfuscation to hide its intent, then downloads and runs code from {}.",
+            hosts
+        );
+    }
+
+    if findings
+        .iter()
+        .any(|f| f.rule == RuleId::R2 && f.severity >= Severity::High)
+    {
+        if hosts.is_empty() {
+            return "This command decodes and runs a hidden PowerShell payload with high-risk actions."
+                .to_string();
+        }
+        return format!(
+            "This command decodes a hidden PowerShell payload and downloads/runs code from {}.",
+            hosts
+        );
+    }
+
+    if findings.iter().any(|f| f.rule == RuleId::R3) {
+        let prefix = if findings.iter().any(|f| f.rule == RuleId::R4) {
+            "Combined with copy-paste lure instructions, this command"
+        } else {
+            "This command"
+        };
+        if hosts.is_empty() {
+            return format!(
+                "{} downloads and runs code from an unverified source.",
+                prefix
+            );
+        }
+        return format!(
+            "{} downloads and runs code from {} without verifying the source.",
+            prefix, hosts
+        );
+    }
+
+    if let Some(r5) = findings.iter().find(|f| f.rule == RuleId::R5) {
+        return r5.summary.clone();
+    }
+
+    if let Some(first) = findings.first() {
+        if severity >= Severity::Medium && !obfuscations.is_empty() {
+            return first.summary.clone();
+        }
+        return first.summary.clone();
+    }
+
+    "No suspicious download-and-execute patterns detected.".to_string()
+}
