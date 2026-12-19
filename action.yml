@@ -11,13 +11,13 @@ inputs:
     required: false
     default: ""
   critical-action:
-    description: "Moderation action for Critical comments from non-maintainers: 'delete' or 'minimize'"
+    description: "Moderation action for Critical comments from non-maintainers: 'minimize' (safe default) or 'delete'"
     required: false
-    default: "delete"
+    default: "minimize"
   block-user:
-    description: "Automatically block untrusted authors who post Critical malware payloads"
+    description: "Automatically block untrusted authors who post Critical malware payloads (opt-in)"
     required: false
-    default: "true"
+    default: "false"
   dry-run:
     description: "Evaluate and report planned actions without calling GitHub moderation APIs"
     required: false
@@ -29,7 +29,7 @@ inputs:
   version:
     description: "Release tag to download (defaults to this action's pinned release tag); falls back to building from action source"
     required: false
-    default: "v0.3.1"
+    default: "v0.4.0"
 
 outputs:
   severity:
@@ -69,7 +69,7 @@ runs:
         BIN_PATH="${BIN_DIR}/minuki"
 
         if [ "$VERSION" = "latest" ]; then
-          echo "::warning::minuki action 'version: latest' floats across releases; pin a tag such as v0.3.1 for supply-chain reproducibility." >&2
+          echo "::warning::minuki action 'version: latest' floats across releases; pin a tag such as v0.4.0 for supply-chain reproducibility." >&2
           BASE_URL="https://github.com/${RELEASE_REPO}/releases/latest/download"
         else
           BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${VERSION}"
