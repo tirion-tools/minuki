@@ -346,5 +346,23 @@
     "description": "Official Docker installer split across two code blocks",
     "mode": "document",
     "input": "Step 1:\n```sh\ncurl -fsSL https://get.docker.com -o get-docker.sh\n```\nStep 2:\n```sh\nsudo sh get-docker.sh\n```"
+  },
+  {
+    "id": "rustup_with_ellipsis_comment",
+    "description": "Official installer followed by a comment with an ellipsis",
+    "mode": "command",
+    "input": "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh # wait\u2026"
+  },
+  {
+    "id": "rustup_with_symbols_comment",
+    "description": "Official installer followed by everyday symbols",
+    "mode": "command",
+    "input": "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh # Rust\u2122 needs 2 m\u00b2, \u21165"
+  },
+  {
+    "id": "base64_decode_jwt_header",
+    "description": "Reading a JWT header",
+    "mode": "command",
+    "input": "echo eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9 | base64 -d | jq ."
   }
 ]

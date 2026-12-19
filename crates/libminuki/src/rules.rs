@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use crate::chain::{
-    CrossBlockTracker, base_name, download_tool_hits, is_interpreter, is_python,
-    runs_downloaded_file, skip_wrappers,
+    CrossBlockTracker, base_name, download_tool_hits, has_encoded_command_literal,
+    has_undecoded_base64, is_interpreter, is_python, runs_downloaded_file, skip_wrappers,
 };
 use crate::credentials::credential_access_hits;
 use crate::deobfuscate::deobfuscate;
@@ -289,6 +289,10 @@ fn run_command_inspection(
                 detail: "Detected PowerShell -EncodedCommand paired with evasion flags."
                     .to_string(),
             });
+        } else if deob.decoded_payloads.is_empty()
+            && has_encoded_command_literal(&text.to_ascii_lowercase())
+        {
+            findings.push(undecoded_payload_finding());
         } else {
             findings.push(Finding {
                 rule: RuleId::R2,
@@ -299,6 +303,17 @@ fn run_command_inspection(
                     .to_string(),
             });
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // Rule R2, continued: Base64 that is executed but could not be read (High)
+    // ------------------------------------------------------------------------
+    if signals.has_exec
+        && !findings.iter().any(|f| f.severity >= Severity::High)
+        && has_undecoded_base64(&deob.text.to_ascii_lowercase())
+    {
+        findings.retain(|f| f.rule != RuleId::R2);
+        findings.push(undecoded_payload_finding());
     }
 
     // ------------------------------------------------------------------------
@@ -460,6 +475,18 @@ fn join_continued_lines(text: &str) -> String {
         }
     }
     out
+}
+
+/// "We could not decode it" must never read as "it is safe".
+fn undecoded_payload_finding() -> Finding {
+    Finding {
+        rule: RuleId::R2,
+        severity: Severity::High,
+        summary: "Command runs Base64-encoded code that could not be decoded for inspection."
+            .to_string(),
+        detail: "An encoded literal is executed, but it is too large, compressed or malformed to read."
+            .to_string(),
+    }
 }
 
 // ============================================================================

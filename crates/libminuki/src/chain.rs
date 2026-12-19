@@ -112,6 +112,86 @@ fn names_tools_without_running_them(tokens: &[String]) -> bool {
     }
 }
 
+/// Shortest literal treated as an encoded payload rather than an ordinary argument.
+const MIN_ENCODED_LEN: usize = 16;
+
+/// Returns true if `lower` still decodes a Base64 *literal* after unfolding, which means we could
+/// not read it: too large, compressed, or garbled in a way the real decoder tolerates.
+///
+/// Literals only. `base64 -d key.b64` and `echo $SECRET | base64 -d` are ordinary administration.
+pub(crate) fn has_undecoded_base64(lower: &str) -> bool {
+    has_undecoded_base64_at(lower, 0)
+}
+
+fn has_undecoded_base64_at(lower: &str, depth: usize) -> bool {
+    if let Some(at) = lower.find("frombase64string(") {
+        let arg = lower[at + "frombase64string(".len()..].trim_start();
+        if let Some(quote) = arg.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            let literal = arg[1..].split(quote).next().unwrap_or("");
+            if literal.len() >= MIN_ENCODED_LEN && !literal.starts_with('$') {
+                return true;
+            }
+        }
+    }
+    if !lower.contains("base64") {
+        return false;
+    }
+
+    let is_literal = |t: &String| t.len() >= MIN_ENCODED_LEN && !t.contains(['$', ' ']);
+    let mut pipeline_has_literal = false;
+    for cmd in split_commands(lower) {
+        if !cmd.piped {
+            pipeline_has_literal = false;
+        }
+        // `eval "$(echo ... | base64 -d)"` holds the pipeline in one quoted argument.
+        if depth < MAX_NESTING
+            && cmd
+                .tokens
+                .iter()
+                .any(|t| t.contains(char::is_whitespace) && has_undecoded_base64_at(t, depth + 1))
+        {
+            return true;
+        }
+        let tokens = &cmd.tokens[skip_wrappers(&cmd.tokens).min(cmd.tokens.len())..];
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let head = base_name(first);
+        let args = &tokens[1..];
+        let decodes = (matches!(head, "base64" | "gbase64")
+            || (head == "openssl" && args.iter().any(|a| a.contains("base64"))))
+            && args
+                .iter()
+                .any(|a| a == "--decode" || (a.starts_with('-') && !a.starts_with("--") && a.contains('d')));
+        if decodes {
+            let here_string = args
+                .iter()
+                .skip_while(|a| !a.starts_with("<<<"))
+                .any(|a| is_literal(&a.trim_start_matches('<').to_string()));
+            if pipeline_has_literal || here_string {
+                return true;
+            }
+        } else if matches!(head, "echo" | "printf") {
+            pipeline_has_literal |= args.iter().any(is_literal);
+        }
+    }
+    false
+}
+
+/// Returns true if PowerShell's `-EncodedCommand` receives a literal (not a variable).
+pub(crate) fn has_encoded_command_literal(lower: &str) -> bool {
+    split_commands(lower).iter().any(|cmd| {
+        cmd.tokens.windows(2).any(|pair| {
+            let flag = pair[0].trim_start_matches(['-', '/']);
+            flag.len() < pair[0].len()
+                && !flag.is_empty()
+                && (flag == "ec" || "encodedcommand".starts_with(flag))
+                && pair[1].len() >= MIN_ENCODED_LEN
+                && !pair[1].contains(['$', ' '])
+        })
+    })
+}
+
 /// Base name of a command or file: `"/usr/bin/curl"` -> `curl`, `$env:temp\a.exe` -> `a.exe`.
 pub(crate) fn base_name(token: &str) -> &str {
     let token = token.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
@@ -577,6 +657,9 @@ fn split_commands(text: &str) -> Vec<Command> {
         let mut tokens: Vec<String> = Vec::new();
         let mut current = String::new();
         let mut quoted_empty = false;
+        // True once `current` holds more than a redirection such as `2>`. Tracked rather than
+        // recomputed, because rescanning `current` made a run of `>` quadratic.
+        let mut has_word = false;
         // Set once a quote has no partner on this line, so the search runs at most once per kind.
         let (mut lone_single, mut lone_double) = (false, false);
         let mut chars = line.char_indices().peekable();
@@ -587,6 +670,7 @@ fn split_commands(text: &str) -> Vec<Command> {
                     tokens.push(std::mem::take(&mut current));
                 }
                 quoted_empty = false;
+                has_word = false;
             };
         }
         macro_rules! end_command {
@@ -624,6 +708,7 @@ fn split_commands(text: &str) -> Vec<Command> {
                     let end = idx + 1 + len;
                     current.push_str(&line[idx + 1..end]);
                     quoted_empty |= len == 0;
+                    has_word |= len > 0;
                     while chars.next_if(|(i, _)| *i <= end).is_some() {}
                 }
                 '#' if current.is_empty() => break,
@@ -646,19 +731,18 @@ fn split_commands(text: &str) -> Vec<Command> {
                 }
                 '`' => {}
                 // `bash<a` and `curl ...>a` need no spaces. Keep `2>` and `<(` intact.
-                '<' | '>'
-                    if current
-                        .bytes()
-                        .any(|b| !b.is_ascii_digit() && b != b'>' && b != b'&') =>
-                {
+                '<' | '>' if has_word => {
                     end_token!();
                     current.push(ch);
                 }
-                c => current.push(c),
+                c => {
+                    has_word |= !c.is_ascii_digit() && !matches!(c, '<' | '>');
+                    current.push(c);
+                }
             }
         }
         end_command!(false);
-        let _ = quoted_empty;
+        let _ = (quoted_empty, has_word);
     }
     commands
 }
