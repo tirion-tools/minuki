@@ -1,8 +1,8 @@
 ; Inno Setup user-scope installer for Minuki CLI & Minuki Clipboard Guard (no UAC/admin required).
-; Build with: iscc /DMyAppVersion=0.3.0 packaging\windows\minuki.iss
+; Build with: iscc /DMyAppVersion=0.4.0 packaging\windows\minuki.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #define MyAppVersion "0.4.0"
 #endif
 
 [Setup]
@@ -25,6 +25,7 @@ ChangesEnvironment=yes
 [Tasks]
 Name: "autostart"; Description: "Start Minuki Clipboard Guard automatically when signing in"; GroupDescription: "Protection:"; Flags: checkedonce
 Name: "pshook"; Description: "Install PowerShell PSReadLine Enter-key pre-exec hook"; GroupDescription: "Protection:"; Flags: checkedonce
+Name: "updatecheck"; Description: "Check weekly for signed Minuki updates (notify only)"; GroupDescription: "Protection:"; Flags: checkedonce
 
 [Files]
 Source: "..\..\target\release\minuki.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -40,8 +41,10 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\minuki.exe"; Parameters: "install-hooks --shell powershell --bin ""{app}\minuki.exe"""; Tasks: pshook; Flags: runhidden waituntilterminated
+Filename: "{app}\minuki.exe"; Parameters: "install-updater --mode check --bin ""{app}\minuki.exe"""; Tasks: updatecheck; Flags: runhidden waituntilterminated
 Filename: "{app}\minuki-guard.exe"; Parameters: "run"; Description: "Launch Minuki Clipboard Guard now"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/IM minuki-guard.exe /F"; Flags: runhidden; RunOnceId: "StopMinukiGuard"
 Filename: "{app}\minuki.exe"; Parameters: "uninstall-hooks --shell powershell"; Flags: runhidden; RunOnceId: "RemoveMinukiPsHook"
+Filename: "{app}\minuki.exe"; Parameters: "uninstall-updater"; Flags: runhidden; RunOnceId: "RemoveMinukiUpdater"

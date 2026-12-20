@@ -39,30 +39,41 @@ jobs:
         run: |
           cargo build --release -p minuki-cli --features sandbox
           cargo build --release -p minuki-guard
-      - name: Package release assets
+      - name: Package Linux binaries and Ubuntu .deb
         run: |
-          cp target/release/minuki minuki-linux-x86_64
-          cp target/release/minuki-guard minuki-guard-linux-x86_64
-          sha256sum minuki-linux-x86_64 > minuki-linux-x86_64.sha256
-          sha256sum minuki-guard-linux-x86_64 > minuki-guard-linux-x86_64.sha256
-      - name: Attest build provenance for Linux binaries
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          mkdir -p dist-linux
+          cp target/release/minuki dist-linux/minuki-linux-x86_64
+          cp target/release/minuki-guard dist-linux/minuki-guard-linux-x86_64
+          ./packaging/linux/build-deb.sh "$VER" target/release/minuki target/release/minuki-guard dist-linux
+          dpkg-deb --info "dist-linux/minuki_${VER}_amd64.deb"
+          dpkg-deb --contents "dist-linux/minuki_${VER}_amd64.deb"
+          (cd dist-linux && for f in minuki-linux-x86_64 minuki-guard-linux-x86_64 "minuki_${VER}_amd64.deb"; do
+            sha256sum "$f" > "${f}.sha256"
+          done)
+      - name: Upload Linux release assets for manifest signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux
+          path: dist-linux/*
+          retention-days: 1
+      - name: Attest build provenance for Linux binaries and .deb
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            minuki-linux-x86_64
-            minuki-guard-linux-x86_64
+            dist-linux/minuki-linux-x86_64
+            dist-linux/minuki-guard-linux-x86_64
+            dist-linux/minuki_*_amd64.deb
       - name: Publish Linux assets to GitHub Release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: |
-            minuki-linux-x86_64
-            minuki-linux-x86_64.sha256
-            minuki-guard-linux-x86_64
-            minuki-guard-linux-x86_64.sha256
+            dist-linux/*
 
   build-windows:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     needs: build-linux
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -77,24 +88,83 @@ jobs:
         run: |
           cargo build --release -p minuki-cli --features sandbox
           cargo build --release -p minuki-guard
-      - name: Package Windows release assets
+      - name: Package Windows binaries and Inno Setup installer
         shell: pwsh
         run: |
-          Copy-Item target/release/minuki.exe minuki-windows-x86_64.exe
-          Copy-Item target/release/minuki-guard.exe minuki-guard-windows-x86_64.exe
-          (Get-FileHash minuki-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower() + "  minuki-windows-x86_64.exe" | Set-Content -NoNewline minuki-windows-x86_64.exe.sha256
-          (Get-FileHash minuki-guard-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower() + "  minuki-guard-windows-x86_64.exe" | Set-Content -NoNewline minuki-guard-windows-x86_64.exe.sha256
-      - name: Attest build provenance for Windows binaries
+          $ErrorActionPreference = "Stop"
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          Copy-Item target\release\minuki.exe dist-windows\minuki-windows-x86_64.exe
+          Copy-Item target\release\minuki-guard.exe dist-windows\minuki-guard-windows-x86_64.exe
+
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source } else {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          $outDir = (Resolve-Path dist-windows).Path
+          & $iscc "/DMyAppVersion=$ver" "/O$outDir" "packaging\windows\minuki.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setupExe = Join-Path $outDir "minuki-$ver-windows-x86_64-setup.exe"
+          if (-not (Test-Path $setupExe)) {
+            Write-Error "Expected Inno Setup output not found: $setupExe"
+            exit 1
+          }
+
+          Get-ChildItem dist-windows -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)" | Set-Content -NoNewline "$($_.FullName).sha256"
+          }
+      - name: Upload Windows release assets for manifest signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows
+          path: dist-windows/*
+          retention-days: 1
+      - name: Attest build provenance for Windows binaries and installer
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            minuki-windows-x86_64.exe
-            minuki-guard-windows-x86_64.exe
+            dist-windows/minuki-windows-x86_64.exe
+            dist-windows/minuki-guard-windows-x86_64.exe
+            dist-windows/minuki-*-windows-x86_64-setup.exe
       - name: Publish Windows assets to GitHub Release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: |
-            minuki-windows-x86_64.exe
-            minuki-windows-x86_64.exe.sha256
-            minuki-guard-windows-x86_64.exe
-            minuki-guard-windows-x86_64.exe.sha256
+            dist-windows/*
+
+  sign-manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [build-linux, build-windows]
+    steps:
+      - name: Download all Linux and Windows release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Sign unified Ed25519 release manifest
+        env:
+          MINUKI_RELEASE_SIGNING_KEY: ${{ secrets.MINUKI_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          chmod +x release-assets/minuki-linux-x86_64
+          ./release-assets/minuki-linux-x86_64 sign-manifest --tag "$GITHUB_REF_NAME" --dir release-assets
+          cat "release-assets/minuki-${GITHUB_REF_NAME}-manifest.json"
+          cat "release-assets/minuki-${GITHUB_REF_NAME}-manifest.json.sig"
+      - name: Attest signed manifest provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/minuki-*-manifest.json
+            release-assets/minuki-*-manifest.json.sig
+      - name: Publish signed manifest to GitHub Release
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          files: |
+            release-assets/minuki-*-manifest.json
+            release-assets/minuki-*-manifest.json.sig
