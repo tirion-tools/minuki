@@ -3462,6 +3462,76 @@ fn is_stdin_device_path(arg: &str) -> bool {
     )
 }
 
+/// Drop the contents of plain `'...'` and `"..."` string literals so only code outside quotes
+/// remains. Respects backslash escapes (`\"`, `\'`, `\\`), triple-quoted strings (`"""`/`'''`),
+/// and preserves Python f-strings (`f"..."` / `f'...'`, which can execute code inside `{...}`).
+fn strip_quoted_text(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0usize;
+
+    while i < n {
+        let c = chars[i];
+        if c == '\'' || c == '"' {
+            // Do not strip Python f-strings (`f"..."`, `rf"..."`, `fr"..."`) because `{...}`
+            // inside an f-string executes arbitrary Python expressions (`f"{exec(...)}"`)!
+            let is_fstring = {
+                let mut p = i;
+                let mut saw_f = false;
+                while p > 0 && chars[p - 1].is_ascii_alphabetic() {
+                    p -= 1;
+                    if matches!(chars[p], 'f' | 'F') {
+                        saw_f = true;
+                    }
+                }
+                let prefix_len = i - p;
+                let before_ok = p == 0 || !(chars[p - 1].is_ascii_alphanumeric() || chars[p - 1] == '_');
+                saw_f && before_ok && prefix_len <= 2
+            };
+            if is_fstring {
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+
+            let is_triple = i + 2 < n && chars[i + 1] == c && chars[i + 2] == c;
+            out.push(' ');
+            if is_triple {
+                i += 3;
+                while i < n {
+                    if chars[i] == '\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    if i + 2 < n && chars[i] == c && chars[i + 1] == c && chars[i + 2] == c {
+                        i += 3;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+                while i < n {
+                    if chars[i] == '\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == c {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 fn contains_word_ascii(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
     let nlen = needle.len();
@@ -3554,13 +3624,14 @@ fn interpreter_executes_stdin(interp: &str, args: &[&str]) -> bool {
                             || code.contains('`')
                             || contains_word_ascii(&code, "qx")
                     } else {
-                        // In Python/Node/PHP, execution calls require `(` (or `subprocess.` /
-                        // `child_process`), avoiding FPs on JSON keys like `["system"]`!
-                        code.contains("eval(")
-                            || code.contains("exec(")
-                            || code.contains("system(")
-                            || code.contains("popen(")
-                            || code.contains("subprocess.")
+                        // Look at identifier names outside plain string literals (respecting `\`
+                        // escapes and preserving Python f-strings), so JSON keys like `["system"]`
+                        // stay quiet while `exec (x)`, `from subprocess import run`, `a="\"";exec(...)`,
+                        // and `f"{exec(...)}"` are all caught.
+                        let names = strip_quoted_text(&code);
+                        ["eval", "exec", "system", "popen", "subprocess"]
+                            .iter()
+                            .any(|w| contains_word_ascii(&names, w))
                             || code.contains("child_process")
                     };
                     return runs_shell_or_eval;
