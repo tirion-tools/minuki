@@ -172,7 +172,85 @@ const SHARED_UNTRUSTED_BARE_HOSTS: &[&str] = &[
     "sourceforge.net",
     "storage.googleapis.com",
     "s3.amazonaws.com",
+    "objects.githubusercontent.com",
+    "user-images.githubusercontent.com",
+    "git.sr.ht",
+    "huggingface.co",
+    "cdn.jsdelivr.net",
+    "unpkg.com",
 ];
+
+fn is_shared_bare_host(host_lower: &str) -> bool {
+    SHARED_UNTRUSTED_BARE_HOSTS.contains(&host_lower)
+        || PASTE_OR_RAW_HOSTS.contains(&host_lower)
+        || URL_SHORTENERS.contains(&host_lower)
+}
+
+/// Returns `true` if a caller-supplied `allow-domains` entry will be ignored because it names a
+/// shared/multi-tenant/paste host without a sufficiently specific path prefix.
+pub fn is_refused_allowlist_entry(raw: &str) -> bool {
+    let stripped = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let (host, prefix) = match stripped.split_once('/') {
+        Some((h, p)) => (
+            h.trim_end_matches('.').to_ascii_lowercase(),
+            Some(p.trim_matches('/').to_ascii_lowercase()),
+        ),
+        None => (stripped.trim_end_matches('.').to_ascii_lowercase(), None),
+    };
+    if host.is_empty() || !host.contains('.') {
+        return true;
+    }
+    match prefix.as_deref() {
+        None | Some("") => is_shared_bare_host(&host),
+        Some(p) => !is_valid_shared_prefix(&host, p),
+    }
+}
+
+/// Shared CDN paths like `cdn.jsdelivr.net/gh` or `cdn.jsdelivr.net/npm` still point to all of
+/// GitHub or all of npm; require at least `gh/<owner>/<repo>` (3 segments) or `npm/<pkg>` (2).
+fn is_valid_shared_prefix(host_lower: &str, prefix: &str) -> bool {
+    let segs: Vec<&str> = prefix.split('/').filter(|s| !s.is_empty()).collect();
+    if host_lower == "cdn.jsdelivr.net" {
+        return match segs.first().copied() {
+            Some("gh") => segs.len() >= 3,
+            Some("npm") => segs.len() >= 2,
+            _ => segs.len() >= 2,
+        };
+    }
+    true
+}
+
+/// A path under `owner/repo` on GitHub is not always owner-controlled: GitHub also serves commits
+/// from any fork (including short 4-6 char hex SHAs), `refs/pull/N`, and comment attachments
+/// (`github.com/OWNER/REPO/files/...`). Trust only branches, tags, and releases unless the
+/// maintainer's own entry pins the exact ref. Always true for non-GitHub hosts.
+fn is_repo_controlled_github_path(host: &str, path: &str, entry_prefix: &str) -> bool {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let names_ref = |idx: usize| entry_prefix.split('/').nth(idx).is_some_and(|s| s != "refs");
+    let ref_ok = |rest: &[&str]| match rest {
+        ["refs", "heads" | "tags", _, ..] => true,
+        ["refs", ..] | [] => false,
+        // Reject any pure-hex commit hash of length >= 4 (GitHub resolves 4-6 char short SHAs
+        // from forks too; no ordinary branch/tag name is 4+ pure hex digits).
+        [git_ref, ..] => git_ref.len() < 4 || !git_ref.bytes().all(|b| b.is_ascii_hexdigit()),
+    };
+    match host {
+        "raw.githubusercontent.com" => names_ref(2) || ref_ok(segs.get(2..).unwrap_or(&[])),
+        "github.com" => match segs.get(2..).unwrap_or(&[]) {
+            ["releases", ..] => true,
+            ["raw", rest @ ..] => names_ref(3) || ref_ok(rest),
+            _ => false,
+        },
+        _ => true,
+    }
+}
 
 /// Returns true if `url` matches a caller-configured `extra_allowlist` entry over HTTPS.
 ///
@@ -216,21 +294,20 @@ pub(crate) fn is_extra_allowlisted_url(
         match entry_prefix {
             None => {
                 // Never allow whole-host allowlisting of shared/multi-tenant/paste/shortener hosts!
-                if SHARED_UNTRUSTED_BARE_HOSTS.contains(&host_lower.as_str())
-                    || PASTE_OR_RAW_HOSTS.contains(&host_lower.as_str())
-                    || URL_SHORTENERS.contains(&host_lower.as_str())
-                {
+                if is_shared_bare_host(&host_lower) {
                     continue;
                 }
                 return true;
             }
             Some(prefix) => {
-                if !is_canonical_path(prefix) {
+                if !is_canonical_path(prefix) || !is_valid_shared_prefix(&host_lower, prefix) {
                     continue;
                 }
                 let want = format!("/{prefix}");
                 let want_slash = format!("/{prefix}/");
-                if path_lower == want || path_lower.starts_with(&want_slash) {
+                if (path_lower == want || path_lower.starts_with(&want_slash))
+                    && is_repo_controlled_github_path(&host_lower, &path_lower, prefix)
+                {
                     return true;
                 }
             }

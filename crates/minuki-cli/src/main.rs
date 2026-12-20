@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use github::{CriticalAction, GithubCheckOptions, print_github_outcome, run_github_check};
-use libminuki::{InspectConfig, Report, Severity, inspect, inspect_with_config};
+use libminuki::{InspectConfig, Report, Severity, inspect, inspect_with_config, is_refused_allowlist_entry};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -206,6 +206,13 @@ fn main() -> ExitCode {
             };
 
             let _ = no_deep;
+            for dom in &allow_domains {
+                if is_refused_allowlist_entry(dom) {
+                    eprintln!(
+                        "minuki: warning: ignoring allow-domain '{dom}' (shared hosts require a repository/package path prefix, e.g. raw.githubusercontent.com/acme/tool)"
+                    );
+                }
+            }
             let mut cfg = if document {
                 InspectConfig::document()
             } else {
@@ -255,6 +262,13 @@ fn main() -> ExitCode {
             no_deep,
         } => {
             let _ = no_deep;
+            for dom in &allow_domains {
+                if is_refused_allowlist_entry(dom) {
+                    eprintln!(
+                        "::warning::minuki ignoring allow-domain '{dom}': shared hosts require a repository/package path prefix (e.g. raw.githubusercontent.com/acme/tool)"
+                    );
+                }
+            }
             let resolved_event_name = event_name
                 .or_else(|| non_empty_env("GITHUB_EVENT_NAME"))
                 .unwrap_or_else(|| "issue_comment".to_string());

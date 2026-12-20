@@ -32,7 +32,7 @@ inputs:
     required: false
     default: "false"
   allow-domains:
-    description: "Comma- or newline-separated HTTPS installer hostnames to allowlist for this repository (e.g. mytool.dev)"
+    description: "Comma- or newline-separated HTTPS addresses for your project's own installer scripts: an owned domain (mytool.dev) or scoped repository path (raw.githubusercontent.com/acme/tool, github.com/acme/tool/releases). Shared hosts without a path, commit hashes, PR refs, comment attachments, and HTTP are never allowlisted."
     required: false
     default: ""
   release-repo:

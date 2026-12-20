@@ -85,7 +85,7 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 | `block-user` | `"false"` | Opt-in automatic user/org blocking on `Alarm` payloads from `BotLike` / untrusted accounts. |
 | `reputation` | `"true"` | Run lightweight `GITHUB_TOKEN`-safe REST actor-substance checks on flagged non-maintainer events (never runs on `Clean` comments). |
 | `dry-run` | `"false"` | Report planned actions in the job summary without calling moderation APIs. |
-| `allow-domains` | `""` | Comma- or newline-separated HTTPS hostnames for your project's own installer scripts (e.g. `mytool.dev`). HTTP downgrades are never allowlisted. |
+| `allow-domains` | `""` | Comma- or newline-separated HTTPS addresses for your project's own installer scripts: a domain you own (`mytool.dev`) or a scoped repository path (`raw.githubusercontent.com/acme/tool`, `github.com/acme/tool/releases`). Shared hosts without a path are ignored, as are commit hashes, pull request refs, comment attachments, and HTTP URLs. |
 | `version` | `v0.1.0` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
 
 ## Outputs

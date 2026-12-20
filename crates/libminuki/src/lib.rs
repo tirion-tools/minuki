@@ -25,6 +25,7 @@ pub use types::{
     InspectConfig, ObfuscationKind, Report, RuleId, Severity, Uncertainty, UrlClassification,
     Verdict,
 };
+pub use allowlist::is_refused_allowlist_entry;
 pub use urls::{defang_host, defang_url};
 
 /// Sound post-Display quick check: returns `false` only when Stage 1 Display rendering
