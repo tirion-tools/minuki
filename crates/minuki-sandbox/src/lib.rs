@@ -575,6 +575,7 @@ fn contains_word(haystack: &str, word: &str) -> bool {
     false
 }
 
+#[cfg(feature = "posix")]
 fn has_shell_param_expansion(s: &str) -> bool {
     // Match `${var...}` while ignoring GitHub Actions `${{ ... }}` template expressions.
     let mut rest = s;
@@ -588,6 +589,7 @@ fn has_shell_param_expansion(s: &str) -> bool {
     false
 }
 
+#[cfg(feature = "posix")]
 fn looks_like_dynamic_posix_segment(seg_text: &str, lang: SegmentLang) -> bool {
     if matches!(lang, SegmentLang::JavaScript | SegmentLang::PowerShell | SegmentLang::Cmd) {
         return false;
@@ -619,6 +621,7 @@ fn looks_like_dynamic_posix_segment(seg_text: &str, lang: SegmentLang) -> bool {
         || (lower.contains('|') && (contains_word(&lower, "sh") || contains_word(&lower, "bash")))
 }
 
+#[cfg(feature = "js")]
 fn looks_like_dynamic_js_segment(seg_text: &str, lang: SegmentLang) -> bool {
     if matches!(lang, SegmentLang::Bash | SegmentLang::PowerShell | SegmentLang::Cmd) {
         return false;
