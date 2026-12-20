@@ -6,7 +6,7 @@
 
 *見抜き — seeing right through a disguise.*
 
-Minuki is an open-source Rust static command behavior engine, CLI, and GitHub Action that catches obfuscated download-and-execute lures ("ClickFix", fake GitHub issue fixes, password-protected archive lures, and malicious copy-paste one-liners) on issues, pull requests, reviews, and discussions.
+Minuki is an open-source Rust static command behavior engine, CLI, local desktop clipboard/shell guard (`minuki-guard`), and GitHub Action that catches obfuscated download-and-execute lures ("ClickFix", fake GitHub issue fixes, password-protected archive lures, and malicious copy-paste one-liners) on GitHub and on local Linux/Windows workstations.
 
 ## Why
 
@@ -65,7 +65,7 @@ jobs:
       (github.event_name == 'issues' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     steps:
       - name: Inspect and neutralize ClickFix / malware replies
-        uses: tirion-tools/minuki@v0.2.0
+        uses: tirion-tools/minuki@v0.3.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           dry-run: "true"
@@ -87,7 +87,7 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 | `dry-run` | `"false"` | Report planned actions in the job summary without calling moderation APIs. |
 | `allow-domains` | `""` | Comma- or newline-separated HTTPS addresses for your project's own installer scripts: a domain you own (`mytool.dev`) or a scoped repository path (`raw.githubusercontent.com/acme/tool`, `github.com/acme/tool/releases`). Shared hosts without a path are ignored, as are commit hashes, pull request refs, comment attachments, and HTTP URLs. |
 | `sandbox` | `"true"` | Enable the Tier 2 air-gapped Wasm honey-sandbox (`wasmi` POSIX shell + Boa JS VM) for unresolved dynamic obfuscation (`"false"` runs Tier 1 static analysis only). |
-| `version` | `v0.2.0` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
+| `version` | `v0.3.0` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
 
 ## Outputs
 
@@ -130,22 +130,32 @@ Actor checks run **only** on flagged non-maintainer comments (zero extra API cal
 - **Tested against real GitHub traffic.** Pre-release validation runs across `32,833` real public GitHub comments from two independent GH Archive slices (`2025-01-15-15` and `2025-02-15-15`: `14` High/Critical flags — `11` unverified `raw.githubusercontent.com`/`github.com`/`dl.pipecdn.app` `curl|sh`/`irm|iex` scripts including `1` hidden-window WSL snippet, `2` OS security-weakening commands `xattr`/`DisableRealtimeMonitoring`, and `1` SSH key read), `8,200` metamorphic variation checks (`0` failures), a synthetic obfuscation + WAF matrix (`25/25`), `.example`-sanitized MIT Atomic Red Team templates (`6/6`), `proptest` invariants, and 2,000+ mutated fuzz inputs.
 - **Honest limits.** Stops copy-paste download-and-execute lures, ClickFix bots, and archive-password lures; it does not replace OS sandboxing, antivirus, or patching.
 
-## Local CLI Usage
+## Local CLI & Desktop Protection
 
-Prebuilt Linux binaries (`minuki-linux-x86_64`) are attached to every release, or build from source with stable Rust 1.88+:
+Prebuilt Linux and Windows binaries (`minuki-linux-x86_64`, `minuki-guard-linux-x86_64`, `minuki-windows-x86_64.exe`, `minuki-guard-windows-x86_64.exe`) with SHA-256 checksums and SLSA provenance attestations are attached to every release, or build from source with stable Rust 1.88+:
 
 ```bash
 cargo install --path crates/minuki-cli
 minuki check 'iex (irm ("s{0}log.{1}" -f "ys","example"))'
 minuki check --document --stdin < comment.md
+
+# Local Enter-key terminal hooks (Bash, Zsh, Fish, PowerShell — ~1.5 ms p50)
+minuki install-hooks --shell bash
+
+# Local 100% offline clipboard guard (X11 / Wayland / Windows)
+cargo install --path crates/minuki-guard
+minuki-guard run
 ```
+
+See [docs/desktop-guard.md](docs/desktop-guard.md) for `systemd --user` installation (`packaging/linux/install.sh`), Windows Inno Setup (`packaging/windows/minuki.iss`), password-manager exclusions, and GNOME Wayland notes.
 
 ## Documentation
 
+- [docs/desktop-guard.md](docs/desktop-guard.md) — local Linux & Windows clipboard guard (`minuki-guard`) and shell `Enter`-key pre-exec hooks.
 - [docs/github-shield-setup.md](docs/github-shield-setup.md) — detailed Action setup, `MINUKI_BLOCK_TOKEN` permissions, and personal vs. org blocking.
 - [docs/threat-watch.md](docs/threat-watch.md) — daily automated upstream threat-watch sources.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 5-stage `libminuki` behavior engine and `minuki-cli` policy design.
-- [ROADMAP.md](ROADMAP.md) — planned desktop clipboard guard (`minuki-desktop`) and ecosystem integrations.
+- [ROADMAP.md](ROADMAP.md) — shipped milestones and upcoming ecosystem integrations.
 - [SECURITY.md](SECURITY.md) — vulnerability reporting and verification.
 - [CHANGELOG.md](CHANGELOG.md) — release history.
 - [tirion.tools/minuki/advisories](https://tirion.tools/minuki/advisories) — public detection and hardening log.

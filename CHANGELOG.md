@@ -2,6 +2,26 @@
 
 All notable changes to Minuki are documented here.
 
+## v0.3.0 — Installable Desktop Protection (`minuki-guard` & Shell Hooks)
+
+Adds 100% offline local workstation protection for Linux and Windows alongside the GitHub Repo Shield:
+
+- **Desktop Clipboard Guard (`crates/minuki-guard`):**
+  - Event-driven clipboard watcher with zero polling: pure-Rust X11 (`x11rb` XFixes) and Wayland (`wayland-client` `zwlr_data_control_manager_v1` / `ext_data_control_manager_v1`) on Linux, plus native Win32 (`AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`, `Shell_NotifyIconW` system tray, `windows_subsystem = "windows"` + `AttachConsole`) on Windows.
+  - Auto-quarantines `Alarm` clipboard lures in place with a plain-language placeholder and timed 60 s restore (`minuki-guard restore` / tray click) + 10 s re-quarantine grace; warns without overwriting on `Suspicious` payloads.
+  - Password-manager aware: respects `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory` on Windows and `x-kde-passwordManagerHint` / `application/x-password` on Linux; zero persistence and zero network access (`PrivateNetwork=yes` in `systemd --user`).
+  - Includes optional POSIX-only Tier 2 Wasm honey-sandbox (`--no-default-features --features posix`) with a `5`-per-`5 s` rate limit and 2 s identical-clip dedup.
+  - Packaging & docs: Linux `systemd --user` service + `packaging/linux/install.sh`, Windows user-scope Inno Setup installer (`packaging/windows/minuki.iss`), and [docs/desktop-guard.md](docs/desktop-guard.md).
+- **Shell `Enter`-Key Pre-Exec Hooks (`minuki install-hooks` / `uninstall-hooks` / `hook-script`):**
+  - Idempotent, marker-fenced hooks for Bash (binding both `\C-m` and `\C-j`), Zsh (`accept-line`), Fish, and PowerShell (`PSReadLine` `Enter` key handler) running `minuki check --stdin --quiet --fail-on high` in `~1.5 ms` p50 wall-clock.
+  - Fail-open if `minuki` is uninstalled (blocks strictly on exit code `2`) and rejects shell metacharacters in `--bin`.
+- **Hardening & Performance:**
+  - Fixed `libminuki` shell-builtin shadowing so explicit downloaded paths named like builtins (`curl -so gc.exe ... && ./gc.exe`) are still detected.
+  - Hardened against >64 KiB whitespace-padded ClickFix evasion, Wayland pipe-read hangs (`200 ms` timeout), `/tmp` socket symlink races, Windows non-NUL-terminated `CF_UNICODETEXT` reads (`GlobalSize` bound), and notification Pango/HTML control-char injection.
+  - Added pure-ASCII fast path in `normalize_unicode` and conservative `> 4 KiB` benign-prose fast exit in `minuki-guard`, reducing Tier 1 `p95` across mixed/64 KiB clipboards from `8.36 ms` to `0.40 ms` (~21× faster).
+- **CI & Releases:**
+  - Added `windows-latest` CI job and Windows release builds (`minuki-windows-x86_64.exe`, `minuki-guard-windows-x86_64.exe`) with SHA-256 checksums and SLSA build provenance attestations alongside Linux binaries.
+
 ## v0.2.0 — Tier 2 Air-Gapped Wasm Honey-Sandbox
 
 Adds an optional Tier 2 WebAssembly honey-sandbox (`crates/minuki-sandbox`, enabled in `minuki-cli` via `--features sandbox` and shipped in the prebuilt release binary; never compiled into `libminuki` so offline consumers remain zero-Wasm):

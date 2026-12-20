@@ -1,5 +1,10 @@
 # Roadmap
 
+## Shipped (`v0.3.0` Desktop Clipboard & Shell Protection)
+
+- **Installable Desktop Clipboard Guard (`minuki-guard`):** 100% offline, event-driven Linux (X11 `x11rb` XFixes + Wayland `data-control`, `systemd --user` with `PrivateNetwork=yes`) and Windows (`AddClipboardFormatListener` + `Shell_NotifyIconW` tray + user-scope Inno Setup `.iss`) clipboard guard with password-manager exclusions, automatic quarantine + timed restore, POSIX-only Wasm sandbox support, and SLSA-attested Linux + Windows release binaries.
+- **Shell `Enter`-Key Pre-Exec Hooks (`minuki install-hooks`):** Idempotent Bash (`\C-m` + `\C-j`), Zsh, Fish, and PowerShell (`PSReadLine`) pre-exec hooks checking pasted commands in `~1.5 ms` p50 before execution.
+
 ## Shipped (`v0.2.0` Tier 2 Wasm Honey-Sandbox)
 
 - **Air-gapped Wasm honey-sandbox (`minuki-sandbox`, optional `--features sandbox` in `minuki-cli`, zero Wasm in `libminuki`):** pure-Rust `wasmi` interpreter (`#![forbid(unsafe_code)]`, zero JIT, zero host network/FS, fuel + linear memory + host-heap caps, per-invocation nonced taint tracking) with source-built `wasm32-wasip1` POSIX honey-shell (`brush-parser`, 309 KB) and ES2024 JS honey-VM (`boa_engine`, 2.8 MB). Validated across `61,353` real GitHub comments with `0` new High/Critical false positives and `max_comment_ms = 226 ms`.
@@ -15,11 +20,7 @@
 
 ## Planned
 
-### Desktop Clipboard & Terminal Guard (`minuki-desktop`)
-- Event-driven Windows tray utility (`AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`): 100% offline, auto-quarantine + plain-language alert on `Alarm` payloads.
-- Linux clipboard daemon (Wayland data-control and X11 `XFixes`) with native desktop notifications.
-- Optional PowerShell (`PSReadLine`) and Bash/Zsh pre-exec hooks calling `minuki check --stdin`.
-
 ### Sub-Second GitHub App & Ecosystem Integrations
 - Lightweight Rust webhook service (`minuki-app`) reacting in `< 1 s` across GitHub organizations.
+- macOS (`NSPasteboard` menu-bar guard + `.pkg`/Homebrew tap) and GNOME Wayland desktop extension.
 - Offline email client integration (via `libminuki` with `--no-default-features`) to score ClickFix and copy-paste command lures in incoming mail.
