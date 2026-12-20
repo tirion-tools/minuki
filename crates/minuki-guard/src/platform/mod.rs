@@ -14,6 +14,7 @@ pub enum ControlCommand {
     Quit,
 }
 
+#[cfg(target_os = "linux")]
 impl ControlCommand {
     pub fn as_wire(self) -> &'static str {
         match self {
