@@ -487,6 +487,23 @@ fn lower_simple_command_inner(
     };
     let secret_val = detect_credential_effects(&base, &cred_text, &obf, graph);
 
+    // If the command explicitly invokes a path that matches a previously downloaded file in
+    // the graph (e.g. `curl -so gc.exe ... && ./gc.exe`), execute it directly rather than
+    // letting a builtin name like `gc` / `cat` / `sl` / `echo` shadow the downloaded binary!
+    if (cmd.name.contains('/') || cmd.name.contains('\\'))
+        && let Some(path) = env.parse_path(&cmd.name)
+        && !graph.all_written_values(&path).is_empty()
+    {
+        graph.add_effect(
+            EffectKind::Run {
+                target: ExecTarget::Path(path),
+                interpreter: "direct".into(),
+            },
+            obf,
+        );
+        return (None, None);
+    }
+
     // Handle `echo` / `printf` producing literal text for downstream pipe decoders (`echo <b64> | base64 -d`)
     if matches!(base.as_str(), "echo" | "printf" | "write-output") && cmd.piped_out {
         let lit = extract_echo_payload(&base, &arg_strs);
