@@ -4,6 +4,7 @@ members = [
     "crates/libminuki",
     "crates/minuki-cli",
     "crates/minuki-sandbox",
+    "crates/minuki-guard",
 ]
 exclude = [
     "fuzz",
