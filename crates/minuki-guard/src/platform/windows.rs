@@ -35,7 +35,6 @@ const MENU_QUIT: usize = 1003;
 
 struct WinGuardState {
     engine: GuardEngine,
-    hwnd: HWND,
     fmt_exclude_monitor: u32,
     fmt_clipboard_history: u32,
     fmt_viewer_ignore: u32,
@@ -51,7 +50,8 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 fn copy_wide_into(dst: &mut [u16], s: &str) {
     dst.fill(0);
-    for (slot, ch) in dst.iter_mut().take(dst.len().saturating_sub(1)).zip(s.encode_utf16()) {
+    let max = dst.len().saturating_sub(1);
+    for (slot, ch) in dst.iter_mut().take(max).zip(s.encode_utf16()) {
         *slot = ch;
     }
 }
@@ -360,7 +360,6 @@ pub fn run_daemon(cfg: GuardConfig) -> Result<(), String> {
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(WinGuardState {
                 engine: GuardEngine::new(cfg),
-                hwnd,
                 fmt_exclude_monitor,
                 fmt_clipboard_history,
                 fmt_viewer_ignore,
