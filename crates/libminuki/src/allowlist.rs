@@ -158,6 +158,101 @@ pub(crate) const PASTE_OR_RAW_HOSTS: &[&str] = &[
     "media.discordapp.net",
 ];
 
+/// Multi-tenant code hosting, paste, raw-file, and shortener domains that MUST NEVER be
+/// allowlisted at the bare-host level (a caller must specify a repository/path prefix such as
+/// `raw.githubusercontent.com/acme/tool` or `github.com/acme/tool/releases`).
+const SHARED_UNTRUSTED_BARE_HOSTS: &[&str] = &[
+    "github.com",
+    "raw.githubusercontent.com",
+    "gist.githubusercontent.com",
+    "gist.github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "codeberg.org",
+    "sourceforge.net",
+    "storage.googleapis.com",
+    "s3.amazonaws.com",
+];
+
+/// Returns true if `url` matches a caller-configured `extra_allowlist` entry over HTTPS.
+///
+/// Supports either dedicated bare domains (`mytool.dev`) or scoped path prefixes
+/// (`raw.githubusercontent.com/acme/tool`, `github.com/acme/tool/releases`).
+/// Rejects HTTP downgrades, non-canonical paths (`..`/`%`), and bare multi-tenant/paste hosts.
+pub(crate) fn is_extra_allowlisted_url(
+    url: &crate::types::ExtractedUrl,
+    extra: &[String],
+) -> bool {
+    if extra.is_empty() || !url.normalized.starts_with("https://") {
+        return false;
+    }
+    let after_scheme = &url.normalized["https://".len()..];
+    let raw_path = match after_scheme.find('/') {
+        Some(pos) => &after_scheme[pos..],
+        None => "/",
+    };
+    let path = raw_path.split(['?', '#']).next().unwrap_or("/");
+    if !is_canonical_path(path) {
+        return false;
+    }
+    let path_lower = path.to_ascii_lowercase();
+    let host_lower = url.host.to_ascii_lowercase();
+
+    for entry in extra {
+        let (entry_host, entry_prefix) = match entry.split_once('/') {
+            Some((h, p)) => {
+                let trimmed = p.trim_matches('/');
+                if trimmed.is_empty() {
+                    (h, None)
+                } else {
+                    (h, Some(trimmed))
+                }
+            }
+            None => (entry.as_str(), None),
+        };
+        if entry_host != host_lower {
+            continue;
+        }
+        match entry_prefix {
+            None => {
+                // Never allow whole-host allowlisting of shared/multi-tenant/paste/shortener hosts!
+                if SHARED_UNTRUSTED_BARE_HOSTS.contains(&host_lower.as_str())
+                    || PASTE_OR_RAW_HOSTS.contains(&host_lower.as_str())
+                    || URL_SHORTENERS.contains(&host_lower.as_str())
+                {
+                    continue;
+                }
+                return true;
+            }
+            Some(prefix) => {
+                if !is_canonical_path(prefix) {
+                    continue;
+                }
+                let want = format!("/{prefix}");
+                let want_slash = format!("/{prefix}/");
+                if path_lower == want || path_lower.starts_with(&want_slash) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn apply_extra_allowlist_to_urls(
+    urls: &mut [crate::types::ExtractedUrl],
+    extra: &[String],
+) {
+    if extra.is_empty() {
+        return;
+    }
+    for u in urls {
+        if is_extra_allowlisted_url(u, extra) {
+            u.classification = crate::types::UrlClassification::Allowlisted;
+        }
+    }
+}
+
 /// Returns true if `(scheme, host, path)` matches a curated official installer over HTTPS.
 pub(crate) fn is_allowlisted_installer(scheme: &str, host_lower: &str, path: &str) -> bool {
     if !scheme.eq_ignore_ascii_case("https") {

@@ -724,18 +724,14 @@ impl BehaviorGraph {
         }
     }
 
-    /// Promote HTTPS URLs matching caller-configured `extra_allowlist` hostnames to `Allowlisted`.
-    /// HTTP URLs are never promoted (preventing downgrade attacks even on allowlisted domains).
+    /// Promote HTTPS URLs matching caller-configured `extra_allowlist` entries to `Allowlisted`.
+    /// HTTP downgrades and bare multi-tenant/paste hosts are never promoted.
     pub(crate) fn apply_extra_allowlist(&mut self, domains: &[String]) {
         if domains.is_empty() {
             return;
         }
-        let matches_extra = |u: &ExtractedUrl| -> bool {
-            u.normalized.starts_with("https://")
-                && domains.iter().any(|d| u.host.eq_ignore_ascii_case(d))
-        };
         for u in &mut self.extracted_urls {
-            if matches_extra(u) {
+            if crate::allowlist::is_extra_allowlisted_url(u, domains) {
                 u.classification = UrlClassification::Allowlisted;
             }
         }
@@ -748,7 +744,7 @@ impl BehaviorGraph {
                 | EffectKind::Run {
                     target: ExecTarget::DirectRemote(FetchSource::Url(u)),
                     ..
-                } if matches_extra(u) => {
+                } if crate::allowlist::is_extra_allowlisted_url(u, domains) => {
                     u.classification = UrlClassification::Allowlisted;
                 }
                 _ => {}

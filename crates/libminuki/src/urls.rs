@@ -196,14 +196,16 @@ fn extract_bare_download_targets(
                     && cand.ends_with('O')
                     && cand.len() >= 2
                     && cand[1..].bytes().all(|b| b.is_ascii_alphabetic());
+                let is_wget_dir_prefix =
+                    matches!(tok_lower.as_str(), "wget" | "wget.exe") && *cand == "-P";
                 if is_combined_curl_o
                     || is_combined_wget_o
+                    || is_wget_dir_prefix
                     || matches!(
                         cand_lower.as_str(),
                         "-o" | "--output"
                             | "--output-dir"
                             | "--output-document"
-                            | "-p"
                             | "--directory-prefix"
                             | "-h"
                             | "--header"

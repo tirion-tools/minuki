@@ -84,6 +84,9 @@ pub(crate) struct EvalEnv {
     /// Decoded literal payload text written to a local file (`echo <b64> | base64 -d > a; sh a`),
     /// keyed by `path.full`.
     pub written_texts: HashMap<String, (String, Vec<ObfuscationKind>)>,
+    /// Caller-configured extra HTTPS installer allowlist entries (applied during lowering so
+    /// built-in evasion/extra-operand checks run identically on user-allowed domains — MR-40).
+    pub extra_allowlist: Vec<String>,
     pub steps: usize,
     pub total_steps: usize,
     pub depth: usize,
@@ -764,8 +767,10 @@ fn lower_simple_command_inner(
         return (None, None);
     }
 
-    // Extract URLs from this command's evaluated arguments
-    let urls = extract_urls(&joined_cmd);
+    // Extract URLs from this command's evaluated arguments and apply caller-configured
+    // `extra_allowlist` BEFORE `has_extra_unallowlisted_operand` runs (MR-40).
+    let mut urls = extract_urls(&joined_cmd);
+    crate::allowlist::apply_extra_allowlist_to_urls(&mut urls, &env.extra_allowlist);
 
     // Check globbed executable binary in COMMAND POSITION ONLY (`/???/c?rl`, `/???/b?sh`)
     let (glob_dl, glob_exec) = check_globbed_command_name(&raw_tokens[0]);
@@ -1595,7 +1600,7 @@ fn peel_powershell_wrapper(
                 continue;
             }
         }
-        if matches!(tl.as_str(), "-w" | "-win" | "-windowstyle" | "/w") {
+        if is_ps_flag_prefix(&tl, "windowstyle", 1) {
             if let Some(val) = tokens.get(i + 1) {
                 let vl = val.to_ascii_lowercase();
                 if vl == "hidden" || vl == "h" || vl == "1" {
@@ -1611,7 +1616,7 @@ fn peel_powershell_wrapper(
                 continue;
             }
         }
-        if matches!(tl.as_str(), "-ep" | "-exec" | "-executionpolicy") {
+        if tl == "-ep" || tl == "/ep" || is_ps_flag_prefix(&tl, "executionpolicy", 2) {
             if let Some(val) = tokens.get(i + 1) {
                 let vl = val.to_ascii_lowercase();
                 if matches!(vl.as_str(), "bypass" | "unrestricted") {
@@ -1627,17 +1632,31 @@ fn peel_powershell_wrapper(
                 continue;
             }
         }
-        if matches!(tl.as_str(), "-file" | "-f") {
+        // MR-35: Other value-taking PowerShell CLI flags (including shortened prefixes such as
+        // `-v 2`, `-inputformat none`, `-of text`, `-workingdirectory`, `-configurationname`)
+        // must consume their value token so subsequent `-enc <B64>` is never swallowed!
+        if tl == "-if"
+            || tl == "-of"
+            || tl == "-wd"
+            || is_ps_flag_prefix(&tl, "version", 1)
+            || is_ps_flag_prefix(&tl, "inputformat", 2)
+            || is_ps_flag_prefix(&tl, "outputformat", 2)
+            || is_ps_flag_prefix(&tl, "workingdirectory", 2)
+            || is_ps_flag_prefix(&tl, "configurationname", 4)
+            || is_ps_flag_prefix(&tl, "settingsfile", 2)
+            || is_ps_flag_prefix(&tl, "custompipename", 2)
+        {
+            i += if i + 1 < tokens.len() { 2 } else { 1 };
+            continue;
+        }
+        if is_ps_flag_prefix(&tl, "file", 1) {
             if let Some(path) = tokens.get(i + 1) {
                 file_target = Some(path.as_str());
                 i += 2;
                 continue;
             }
         }
-        if matches!(
-            tl.as_str(),
-            "-c" | "-co" | "-com" | "-comm" | "-comma" | "-comman" | "-command" | "/c"
-        ) {
+        if is_ps_flag_prefix(&tl, "command", 1) {
             taking_command = true;
             i += 1;
             continue;
@@ -1842,7 +1861,7 @@ fn emit_fetch_and_optional_write(
     if urls
         .iter()
         .all(|u| u.classification == UrlClassification::Allowlisted)
-        && has_extra_unallowlisted_operand(tool, args)
+        && has_extra_unallowlisted_operand(tool, args, &env.extra_allowlist)
     {
         graph.add_effect(
             EffectKind::Fetch {
@@ -1881,6 +1900,13 @@ fn is_ps_encoded_command_flag(tl: &str) -> bool {
         .or_else(|| tl.strip_prefix('/'))
         .unwrap_or("");
     rest == "ec" || rest == "e" || (rest.len() >= 2 && "encodedcommand".starts_with(rest))
+}
+
+fn is_ps_flag_prefix(tl: &str, full_name: &str, min_len: usize) -> bool {
+    let Some(rest) = tl.strip_prefix('-').or_else(|| tl.strip_prefix('/')) else {
+        return false;
+    };
+    rest.len() >= min_len && full_name.starts_with(rest)
 }
 
 fn bind_ps_out_variable(
@@ -2492,15 +2518,16 @@ fn is_non_exec_document_ext(path: &str) -> bool {
 
 /// Returns `true` if a `curl`/`wget`/`irm` command carries an extra positional operand that is
 /// neither a flag value nor an allowlisted URL (e.g. `curl -s https://sh.rustup.rs $X | sh`).
-fn has_extra_unallowlisted_operand(tool: &str, args: &[&str]) -> bool {
+fn has_extra_unallowlisted_operand(tool: &str, args: &[&str], extra_allowlist: &[String]) -> bool {
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i];
         let al = a.to_ascii_lowercase();
         if al.starts_with('-') {
-            // Flags that smuggle an extra URL or config file (`--url=...`, `-K`, `--config`, `--next`)
+            // Flags that smuggle an extra URL, config file, or disable TLS verification
+            // (`--url=...`, `-K`, `--config`, `--next`, `-k`/`--insecure` on curl)
             if al == "--url"
-                || al == "-k" && a == "-K"
+                || (al == "-k" && a == "-K")
                 || al == "--config"
                 || al == "--next"
                 || al == "-:"
@@ -2508,7 +2535,8 @@ fn has_extra_unallowlisted_operand(tool: &str, args: &[&str]) -> bool {
                 return true;
             }
             if let Some(url_val) = a.strip_prefix("--url=").or_else(|| a.strip_prefix("--config=")) {
-                let extracted = extract_urls(url_val);
+                let mut extracted = extract_urls(url_val);
+                crate::allowlist::apply_extra_allowlist_to_urls(&mut extracted, extra_allowlist);
                 if extracted.is_empty()
                     || !extracted
                         .iter()
@@ -2542,13 +2570,17 @@ fn has_extra_unallowlisted_operand(tool: &str, args: &[&str]) -> bool {
                 i += 2;
                 continue;
             }
+            // `wget -P <dir>` takes a directory argument; `curl -p` (`--proxytunnel`) does NOT!
+            if tool == "wget" && a == "-P" {
+                i += 2;
+                continue;
+            }
             // Flags taking a value argument
             if matches!(
                 al.as_str(),
                 "-o" | "--output"
                     | "--output-dir"
                     | "--output-document"
-                    | "-p"
                     | "--directory-prefix"
                     | "--proto"
                     | "--tlsv1.2"
@@ -2587,13 +2619,13 @@ fn has_extra_unallowlisted_operand(tool: &str, args: &[&str]) -> bool {
             continue;
         }
         // Positional operand: must be a recognized allowlisted URL (not `$X` or another host!)
-        let extracted = extract_urls(a);
+        let mut extracted = extract_urls(a);
+        crate::allowlist::apply_extra_allowlist_to_urls(&mut extracted, extra_allowlist);
         if extracted.is_empty()
             || !extracted
                 .iter()
                 .all(|u| u.classification == UrlClassification::Allowlisted)
         {
-            let _ = tool;
             return true;
         }
         i += 1;
@@ -3514,14 +3546,23 @@ fn interpreter_executes_stdin(interp: &str, args: &[&str]) -> bool {
                         && a[1..].contains(['e', 'E']));
                 if is_inline_code_flag {
                     let code = args.get(i + 1).copied().unwrap_or("").to_ascii_lowercase();
-                    let runs_shell_or_eval = contains_word_ascii(&code, "eval")
-                        || contains_word_ascii(&code, "exec")
-                        || contains_word_ascii(&code, "system")
-                        || contains_word_ascii(&code, "popen")
-                        || contains_word_ascii(&code, "subprocess")
-                        || code.contains("child_process")
-                        || (matches!(interp, "perl" | "ruby")
-                            && (code.contains('`') || contains_word_ascii(&code, "qx")));
+                    let runs_shell_or_eval = if matches!(interp, "perl" | "ruby") {
+                        contains_word_ascii(&code, "eval")
+                            || contains_word_ascii(&code, "exec")
+                            || contains_word_ascii(&code, "system")
+                            || contains_word_ascii(&code, "popen")
+                            || code.contains('`')
+                            || contains_word_ascii(&code, "qx")
+                    } else {
+                        // In Python/Node/PHP, execution calls require `(` (or `subprocess.` /
+                        // `child_process`), avoiding FPs on JSON keys like `["system"]`!
+                        code.contains("eval(")
+                            || code.contains("exec(")
+                            || code.contains("system(")
+                            || code.contains("popen(")
+                            || code.contains("subprocess.")
+                            || code.contains("child_process")
+                    };
                     return runs_shell_or_eval;
                 }
                 // Flags taking an argument

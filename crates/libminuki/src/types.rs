@@ -290,16 +290,33 @@ impl InspectConfig {
             .iter()
             .take(128)
             .map(|d| {
-                d.trim()
+                // Preserve optional path prefix (e.g. `raw.githubusercontent.com/acme/tool`
+                // or `https://github.com/acme/tool/releases`) so allowing one repo never trusts
+                // the whole host (MR-39).
+                let stripped = d
+                    .trim()
                     .trim_start_matches("https://")
                     .trim_start_matches("http://")
-                    .split('/')
+                    .split(['?', '#'])
                     .next()
                     .unwrap_or("")
-                    .trim_end_matches('.')
-                    .to_ascii_lowercase()
+                    .trim_end_matches('/');
+                if let Some((host, path)) = stripped.split_once('/') {
+                    let clean_host = host.trim_end_matches('.').to_ascii_lowercase();
+                    let clean_path = path.trim_matches('/');
+                    if clean_path.is_empty() {
+                        clean_host
+                    } else {
+                        format!("{clean_host}/{}", clean_path.to_ascii_lowercase())
+                    }
+                } else {
+                    stripped.trim_end_matches('.').to_ascii_lowercase()
+                }
             })
-            .filter(|d| !d.is_empty() && d.contains('.') && !d.contains(char::is_whitespace))
+            .filter(|d| {
+                let host = d.split('/').next().unwrap_or("");
+                !host.is_empty() && host.contains('.') && !d.contains(char::is_whitespace)
+            })
             .collect();
         Self {
             max_input_bytes: self.max_input_bytes.clamp(64, HARD_MAX_INPUT_BYTES),
