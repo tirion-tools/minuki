@@ -16,6 +16,14 @@ pub(crate) struct NormalizedInput {
 pub(crate) fn normalize_unicode(input: &str, max_bytes: usize) -> NormalizedInput {
     let (bounded, truncated) = truncate_utf8(input, max_bytes);
 
+    if bounded.is_ascii() {
+        return NormalizedInput {
+            text: bounded.to_string(),
+            truncated,
+            signals: Vec::new(),
+        };
+    }
+
     let mut signals = Vec::new();
     let mut cleaned = String::with_capacity(bounded.len());
     let mut has_bidi = false;
