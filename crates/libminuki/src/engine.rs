@@ -17,8 +17,8 @@ pub(crate) fn run_behavior_engine(input: &str, raw_cfg: &InspectConfig) -> Repor
     };
 
     // Sound post-Display fast prose exit: only triggers AFTER Markdown/HTML rendering and
-    // Unicode normalization, so markup tricks (`_curl_`, `cu<b></b>rl`, `&verbar;`) never hide.
-    if cfg.document_mode && doc.is_plain_prose() {
+    // Unicode normalization, and NEVER skips when input was truncated.
+    if cfg.document_mode && !doc.truncated && doc.is_plain_prose() {
         return Report {
             verdict: Verdict::Clean,
             severity: Severity::Info,

@@ -1,0 +1,266 @@
+//! Unified GitHub Repo Shield policy table: `Verdict × ActorProfile → ModerationPlan`.
+//!
+//! Hard invariants:
+//! - `Clean` is ALWAYS `NoAction` regardless of actor profile (reputation never acts alone).
+//! - Maintainers (`OWNER` / `MEMBER` / `COLLABORATOR`) are NEVER auto-moderated or blocked.
+//! - `Established` accounts NEVER get auto-deleted/auto-blocked without human review, while
+//!   `Alarm` and `Suspicious` still report prominently in the Job Summary.
+//! - `Uncertain` ("Couldn't tell") NEVER deletes or blocks, and only minimizes for `BotLike`.
+//! - `ArchivePasswordLure` (`Suspicious`, `R4`) minimizes as `SPAM` for `LowHistory`/`BotLike`
+//!   and reports-only for `Established` accounts.
+
+use libminuki::{Report, RuleId, Severity, Verdict};
+
+use crate::github::{
+    BlockAction, ContentAction, CriticalAction, EventKind, GithubCheckOptions, ModerationPlan,
+    ParsedGithubEvent, RAPID_REPLY_THRESHOLD_SECS, is_untrusted_association,
+};
+use crate::reputation::{ActorAssessment, ActorProfile};
+
+pub fn decide_moderation_plan(
+    event: &ParsedGithubEvent,
+    report: &Report,
+    actor: &ActorAssessment,
+    opts: &GithubCheckOptions,
+) -> ModerationPlan {
+    let mut effective_severity = report.severity;
+    let mut behavioral_notes: Vec<String> = actor.signals.clone();
+
+    if let Some(ref err) = actor.lookup_error {
+        behavioral_notes.push(format!(
+            "Actor reputation lookup degraded to {:?} ({err}).",
+            actor.profile
+        ));
+    }
+
+    let untrusted = is_untrusted_association(&event.author_association);
+    let rapid_reply = event
+        .reply_latency_secs
+        .is_some_and(|s| (0..=RAPID_REPLY_THRESHOLD_SECS).contains(&s));
+    let is_archive_lure_only = report.findings.iter().all(|f| f.rule == RuleId::R4)
+        && !report.findings.is_empty()
+        && report
+            .findings
+            .iter()
+            .any(|f| f.summary.contains("archive password"));
+
+    // Rapid (<90s) untrusted reply carrying an actual remote download-and-execute command (`R3`)
+    // escalates `High -> Critical` (archive-password lures stay `High` / `Suspicious` -> minimize only).
+    if report.verdict == Verdict::Suspicious
+        && rapid_reply
+        && untrusted
+        && !is_archive_lure_only
+        && report.has_rule(RuleId::R3)
+    {
+        effective_severity = Severity::Critical;
+        behavioral_notes.push(
+            "Escalated High -> Critical due to rapid reply from untrusted account.".to_string(),
+        );
+    }
+
+    // 1. Clean: NEVER act regardless of actor reputation.
+    if report.verdict == Verdict::Clean {
+        return ModerationPlan {
+            effective_severity: report.severity,
+            actor_profile: actor.profile,
+            behavioral_notes,
+            content_action: ContentAction::None,
+            block_action: BlockAction::None,
+        };
+    }
+
+    // 2. Maintainer bypass: NEVER auto-moderate or block OWNER / MEMBER / COLLABORATOR.
+    if actor.profile == ActorProfile::Maintainer {
+        behavioral_notes.push(format!(
+            "Maintainer bypass active for author_association={}.",
+            event.author_association
+        ));
+        return ModerationPlan {
+            effective_severity,
+            actor_profile: actor.profile,
+            behavioral_notes,
+            content_action: if effective_severity >= Severity::High {
+                ContentAction::SkipMaintainer
+            } else {
+                ContentAction::None
+            },
+            block_action: if effective_severity >= Severity::Critical {
+                BlockAction::SkipMaintainer
+            } else {
+                BlockAction::None
+            },
+        };
+    }
+
+    // Never auto-block GitHub's own bots (e.g. dependabot[bot], github-actions[bot]).
+    let is_github_bot = event.author_login.ends_with("[bot]");
+
+    // Note ClickFix + R1 combo explicitly for audit clarity.
+    if report.has_rule(RuleId::R1) && report.has_rule(RuleId::R4) {
+        behavioral_notes.push(
+            "Confirmed ClickFix malware bot pattern (obfuscated download-and-exec + Run/PowerShell lure)."
+                .to_string(),
+        );
+    }
+
+    let effective_verdict = if effective_severity == Severity::Critical {
+        Verdict::Alarm
+    } else {
+        report.verdict
+    };
+
+    let (content_action, block_action) = match (effective_verdict, actor.profile) {
+        // --------------------------------------------------------------------
+        // Verdict::Alarm (obfuscated/hidden/ClickFix attack or secret exfil)
+        // --------------------------------------------------------------------
+        (Verdict::Alarm, ActorProfile::Established) => {
+            behavioral_notes.push(
+                "Established account flagged with Alarm — reporting for maintainer review without auto-deletion or blocking."
+                    .to_string(),
+            );
+            (ContentAction::None, BlockAction::None)
+        }
+        (Verdict::Alarm, ActorProfile::BotLike) => {
+            let content = alarm_content_action(event.event_kind, opts.critical_action);
+            let block = resolve_block_action(event, is_github_bot, opts);
+            (content, block)
+        }
+        (Verdict::Alarm, ActorProfile::LowHistory | ActorProfile::Unknown) => {
+            let content = alarm_content_action(event.event_kind, opts.critical_action);
+            // If `--block-user` is opted in AND lookup was NOT in an API-error state AND account is
+            // LowHistory or untrusted with no lookup error, respect the configured block policy;
+            // on API error (`lookup_error.is_some()`), NEVER fail closed into blocking!
+            let block = if actor.lookup_error.is_some() {
+                behavioral_notes.push(
+                    "Skipped user blocking because reputation API lookup failed (fail-open rule)."
+                        .to_string(),
+                );
+                BlockAction::SkipDisabled
+            } else {
+                resolve_block_action(event, is_github_bot, opts)
+            };
+            (content, block)
+        }
+
+        // --------------------------------------------------------------------
+        // Verdict::Suspicious (unobfuscated cradle or archive-password lure)
+        // --------------------------------------------------------------------
+        (Verdict::Suspicious, ActorProfile::Established) => {
+            behavioral_notes.push(
+                "Established account flagged with Suspicious — reporting for maintainer review only."
+                    .to_string(),
+            );
+            (ContentAction::None, BlockAction::None)
+        }
+        (Verdict::Suspicious, ActorProfile::BotLike | ActorProfile::LowHistory | ActorProfile::Unknown) => {
+            let content = suspicious_content_action(event.event_kind, untrusted);
+            if actor.profile == ActorProfile::BotLike {
+                behavioral_notes.push(
+                    "Bot-like account posted Suspicious content — minimized/closed for review (consider blocking in org settings)."
+                        .to_string(),
+                );
+            }
+            (content, BlockAction::None)
+        }
+
+        // --------------------------------------------------------------------
+        // Verdict::Uncertain ("Couldn't tell" — parse/eval limit or unreadable blob)
+        // --------------------------------------------------------------------
+        (Verdict::Uncertain, ActorProfile::BotLike) => {
+            let content = match event.event_kind {
+                EventKind::IssueComment
+                | EventKind::PullRequestReview
+                | EventKind::PullRequestReviewComment
+                | EventKind::DiscussionComment => ContentAction::MinimizeSpam,
+                EventKind::Issue | EventKind::PullRequest | EventKind::Discussion => {
+                    ContentAction::None
+                }
+            };
+            behavioral_notes.push(
+                "Uncertain inspection on BotLike account — minimized for review only (never auto-deleted or blocked)."
+                    .to_string(),
+            );
+            (content, BlockAction::None)
+        }
+        (Verdict::Uncertain, _) => {
+            behavioral_notes.push(
+                "Uncertain inspection — reporting in Job Summary only (never auto-moderates alone)."
+                    .to_string(),
+            );
+            (ContentAction::None, BlockAction::None)
+        }
+
+        // Unreachable (`Clean` and `Maintainer` handled above)
+        (Verdict::Clean, _) | (_, ActorProfile::Maintainer) => {
+            (ContentAction::None, BlockAction::None)
+        }
+    };
+
+    ModerationPlan {
+        effective_severity,
+        actor_profile: actor.profile,
+        behavioral_notes,
+        content_action,
+        block_action,
+    }
+}
+
+fn alarm_content_action(kind: EventKind, critical_action: CriticalAction) -> ContentAction {
+    match kind {
+        EventKind::Issue => ContentAction::CloseAndLockIssue,
+        EventKind::PullRequest => ContentAction::CloseAndLockPullRequest,
+        EventKind::Discussion => ContentAction::CloseAndLockDiscussion,
+        // GitHub has no REST delete endpoint for submitted PR review bodies, so minimize via GraphQL.
+        EventKind::PullRequestReview => ContentAction::MinimizeSpam,
+        EventKind::IssueComment
+        | EventKind::PullRequestReviewComment
+        | EventKind::DiscussionComment => match critical_action {
+            CriticalAction::Delete => ContentAction::DeleteComment,
+            CriticalAction::Minimize => ContentAction::MinimizeSpam,
+        },
+    }
+}
+
+fn suspicious_content_action(kind: EventKind, untrusted: bool) -> ContentAction {
+    match kind {
+        EventKind::Issue => {
+            if untrusted {
+                ContentAction::CloseAndLockIssue
+            } else {
+                ContentAction::None
+            }
+        }
+        EventKind::PullRequest => {
+            if untrusted {
+                ContentAction::CloseAndLockPullRequest
+            } else {
+                ContentAction::None
+            }
+        }
+        EventKind::Discussion => {
+            if untrusted {
+                ContentAction::CloseAndLockDiscussion
+            } else {
+                ContentAction::None
+            }
+        }
+        EventKind::IssueComment
+        | EventKind::PullRequestReview
+        | EventKind::PullRequestReviewComment
+        | EventKind::DiscussionComment => ContentAction::MinimizeSpam,
+    }
+}
+
+fn resolve_block_action(
+    event: &ParsedGithubEvent,
+    is_github_bot: bool,
+    opts: &GithubCheckOptions,
+) -> BlockAction {
+    if !opts.block_user || is_github_bot || event.author_login.is_empty() {
+        BlockAction::SkipDisabled
+    } else if event.author_association == "CONTRIBUTOR" && !opts.block_contributors {
+        BlockAction::SkipContributor
+    } else {
+        BlockAction::BlockUser
+    }
+}

@@ -434,6 +434,20 @@ fn lower_ps_node_inner(
             EvalVal::default()
         }
 
+        "argument_list" | "argument_expression_list" => {
+            let mut cursor = node.walk();
+            let mut preferred: Option<EvalVal> = None;
+            let mut last = EvalVal::default();
+            for child in node.named_children(&mut cursor) {
+                let ev = lower_ps_node(child, src, None, None, false, visited, env, graph);
+                if preferred.is_none() && (ev.value_id.is_some() || !ev.obfuscations.is_empty()) {
+                    preferred = Some(ev.clone());
+                }
+                last = ev;
+            }
+            preferred.unwrap_or(last)
+        }
+
         "parenthesized_expression" | "sub_expression" => {
             let mut cursor = node.walk();
             let mut last = EvalVal::default();
@@ -895,7 +909,9 @@ fn eval_ps_invocation(
         }
     }
 
-    // 2. `[System.Text.Encoding]::UTF8.GetString(...)` / `ReadToEnd()` -> propagate inner decoded value
+    // 2. `[System.Text.Encoding]::UTF8.GetString(...)` / `ReadToEnd()` /
+    //    `IO.MemoryStream(...)` / `IO.Compression.GzipStream(...)` / `IO.StreamReader(...)`
+    //    -> propagate inner decoded value
     if matches!(member.as_str(), "getstring" | "readtoend") {
         if member == "getstring"
             && let Some(first) = eval_args.first()
@@ -903,6 +919,16 @@ fn eval_ps_invocation(
             return first.clone();
         }
         return lower_ps_node(target_node, src, None, None, false, visited, env, graph);
+    }
+    if matches!(
+        member.as_str(),
+        "memorystream" | "gzipstream" | "deflatestream" | "streamreader"
+    ) {
+        for a in &eval_args {
+            if a.text.is_some() || a.value_id.is_some() {
+                return a.clone();
+            }
+        }
     }
 
     // 3. `[string]::Join(sep, items)`
