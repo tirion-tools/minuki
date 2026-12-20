@@ -35,6 +35,10 @@ inputs:
     description: "Comma- or newline-separated HTTPS addresses for your project's own installer scripts: an owned domain (mytool.dev) or scoped repository path (raw.githubusercontent.com/acme/tool, github.com/acme/tool/releases). Shared hosts without a path, commit hashes, PR refs, comment attachments, and HTTP are never allowlisted."
     required: false
     default: ""
+  sandbox:
+    description: "Enable Tier 2 air-gapped Wasm honey-sandbox (wasmi POSIX shell & Boa JS VM) for unresolved dynamic obfuscation (set 'false' to run Tier 1 static engine only)"
+    required: false
+    default: "true"
   release-repo:
     description: "Repository hosting prebuilt minuki release binaries"
     required: false
@@ -42,7 +46,7 @@ inputs:
   version:
     description: "Release tag to download (defaults to this action's pinned release tag); falls back to building from action source"
     required: false
-    default: "v0.1.0"
+    default: "v0.2.0"
 
 outputs:
   severity:
@@ -88,7 +92,7 @@ runs:
         BIN_PATH="${BIN_DIR}/minuki"
 
         if [ "$VERSION" = "latest" ]; then
-          echo "::warning::minuki action 'version: latest' floats across releases; pin a tag such as v0.1.0 for supply-chain reproducibility." >&2
+          echo "::warning::minuki action 'version: latest' floats across releases; pin a tag such as v0.2.0 for supply-chain reproducibility." >&2
           BASE_URL="https://github.com/${RELEASE_REPO}/releases/latest/download"
         else
           BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${VERSION}"
@@ -112,7 +116,11 @@ runs:
         else
           rm -rf "$STAGE_DIR"
           echo "Prebuilt binary/checksum not available at ${DL_URL}; building from source..."
-          cargo build --release --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" -p minuki-cli
+          if rustup target add wasm32-wasip1 2>/dev/null; then
+            cargo build --release --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" -p minuki-cli --features sandbox
+          else
+            cargo build --release --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" -p minuki-cli
+          fi
           cp "${GITHUB_ACTION_PATH}/target/release/minuki" "$BIN_PATH"
           chmod +x "$BIN_PATH"
         fi
@@ -128,6 +136,7 @@ runs:
         REPUTATION: ${{ inputs.reputation }}
         DRY_RUN: ${{ inputs.dry-run }}
         ALLOW_DOMAINS: ${{ inputs.allow-domains }}
+        SANDBOX: ${{ inputs.sandbox }}
       run: |
         set -euo pipefail
         ARGS=(github-check --critical-action "$CRITICAL_ACTION")
@@ -141,6 +150,9 @@ runs:
         fi
         if [ "$DRY_RUN" = "true" ]; then
           ARGS+=(--dry-run)
+        fi
+        if [ "$SANDBOX" = "true" ]; then
+          ARGS+=(--sandbox)
         fi
         if [ -n "${ALLOW_DOMAINS}" ]; then
           while IFS= read -r dom; do

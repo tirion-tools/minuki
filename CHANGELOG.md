@@ -2,6 +2,22 @@
 
 All notable changes to Minuki are documented here.
 
+## v0.2.0 — Tier 2 Air-Gapped Wasm Honey-Sandbox
+
+Adds an optional Tier 2 WebAssembly honey-sandbox (`crates/minuki-sandbox`, enabled in `minuki-cli` via `--features sandbox` and shipped in the prebuilt release binary; never compiled into `libminuki` so offline consumers remain zero-Wasm):
+
+- **Pure-Rust `wasmi` host (`#![forbid(unsafe_code)]`, zero JIT / zero RWX pages):**
+  - Runs two pure-Rust `wasm32-wasip1` guests built reproducibly from source via `build.rs` (zero checked-in `.wasm` binaries):
+    - `minuki-wasm-sh` (309 KB, `brush-parser`): POSIX honey-shell supporting variables, `${u//pat/rep}`, `${u:off:len}`, `for`/`while`/`if`/arithmetic loops, shell functions (`$1..$9`, `$@`), pipes, `$(...)`, `<(...)`, in-memory VFS, `tr`/`rev`/`sed`/`awk`/`xargs`/`base64`/`xxd`/`cut`/`head`/`tail`, and honey-shimmed `curl`/`wget`/`nc`/`openssl`/`sh`/`eval`.
+    - `minuki-wasm-js` (2.8 MB, `boa_engine` without ICU): ES2024 JS honey-VM with honey `fetch`, `XMLHttpRequest`, `http`/`https`, `fs` VFS-to-`child_process` taint linkage, `eval`, `Function` + locked `Function.prototype.constructor`, `setTimeout`/`setInterval`, `vm`, `dns`, `TextDecoder`/`TextEncoder`, `Buffer`, `atob`, and anti-fingerprinting cleanup.
+  - Zero real host network, filesystem, environment, clock, or RNG access; per-invocation nonced taint tokens (`__MNK_T_<16hex>_<id>__`) immune to input spoofing; hard Wasm fuel, linear memory, host-heap, event-count, and per-document segment caps.
+  - Reuses `libminuki`'s Stage 1 Display (`extract_rendered_segments`) and URL/allowlist classifier (`classify_url_with_config`), honoring `--allow-domain` / `extra_allowlist` and enriching unresolved Tier 1 Alarms with defanged target IOCs.
+- **CLI & GitHub Action (`--sandbox`, `sandbox: "true"`):**
+  - Wired into both `minuki check --sandbox` and `minuki github-check --sandbox` and exposed via Action input `sandbox` (default `"true"`).
+- **Verification:**
+  - `6/6` adversarial pitfall suites (host-heap flood, 30-block fan-out, infinite loops/memory/recursion traps, prototype-constructor bypass, anti-fingerprinting, taint spoofing, allowlist parity, 150 mutated fuzz inputs) and `22/22` `github_shield` end-to-end tests.
+  - Swept `61,353` real public GitHub comments across two GH Archive slices (`2025-01-15-15` and `2025-02-15-15`): `0` new High/Critical false positives, `< 0.46%` POSIX trigger rate, `0.13%–0.40%` JS trigger rate, `max_comment_ms = 226 ms`.
+
 ## v0.1.0 — Clean Behavior-Engine Reboot
 
 Architectural reboot replacing overlapping regex/string-stripping passes with a single 5-stage `tree-sitter` + Effect/Dataflow IR engine on 100% stable Rust:

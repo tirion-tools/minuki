@@ -65,7 +65,7 @@ jobs:
       (github.event_name == 'issues' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     steps:
       - name: Inspect and neutralize ClickFix / malware replies
-        uses: tirion-tools/minuki@v0.1.0
+        uses: tirion-tools/minuki@v0.2.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           dry-run: "true"
@@ -86,7 +86,8 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 | `reputation` | `"true"` | Run lightweight `GITHUB_TOKEN`-safe REST actor-substance checks on flagged non-maintainer events (never runs on `Clean` comments). |
 | `dry-run` | `"false"` | Report planned actions in the job summary without calling moderation APIs. |
 | `allow-domains` | `""` | Comma- or newline-separated HTTPS addresses for your project's own installer scripts: a domain you own (`mytool.dev`) or a scoped repository path (`raw.githubusercontent.com/acme/tool`, `github.com/acme/tool/releases`). Shared hosts without a path are ignored, as are commit hashes, pull request refs, comment attachments, and HTTP URLs. |
-| `version` | `v0.1.0` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
+| `sandbox` | `"true"` | Enable the Tier 2 air-gapped Wasm honey-sandbox (`wasmi` POSIX shell + Boa JS VM) for unresolved dynamic obfuscation (`"false"` runs Tier 1 static analysis only). |
+| `version` | `v0.2.0` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
 
 ## Outputs
 
@@ -117,6 +118,7 @@ Actor checks run **only** on flagged non-maintainer comments (zero extra API cal
 - **POSIX & macOS (`tree-sitter-bash`):** `base64 -d | sh`, `xxd -r -p | sh`, ANSI-C hex quotes, quote/backslash/newline and empty-variable (`$@`, `$*`, `${x}`, `$()`) command splitting, `$IFS` separators, Bash brace expansion, globbed binary paths at command position (`/???/c?rl`), process substitution (`bash <(curl ...)`), here-strings (`sh<<<$(curl ...)`), file-descriptor/socket cradles (`/dev/tcp`, `nc`/`openssl` pipes), inline interpreter eval-fetch (`python`/`node`/`php`/`perl`/`ruby`), linked two-step download-then-execute chains across code blocks (including `mv`/`cp`/`cat`/`tee`), `osascript`, and Gatekeeper quarantine stripping (`xattr -d com.apple.quarantine`).
 - **JavaScript (`tree-sitter-javascript`, default Cargo feature `js`):** variable/string concatenation, `atob`, `Buffer.from(..., 'base64')`, `String.fromCharCode`, `fetch` + `eval`, and `child_process.execSync` unfolding (consumers such as offline email scanners can disable with `--no-default-features`).
 - **Windows `cmd` / LOLBins & Social Lures:** `^` caret escaping, `%COMSPEC%` slicing, `mshta`, `msiexec`, `certutil`, `bitsadmin`, `regsvr32`, `rundll32`, `conhost --headless`, `finger.exe`, DNS-TXT cradles, public WebDAV UNC paths, FileFix Explorer address-bar lures, and password-protected archive lures (untrusted archive/file-host link + explicit archive password in the same comment).
+- **Tier 2 air-gapped Wasm honey-sandbox (`minuki-sandbox`, optional `--features sandbox` in `minuki-cli`, never compiled into `libminuki`):** runs pure-Rust `wasm32-wasip1` guests (POSIX honey-shell via `brush-parser` and ES2024 JS VM via `boa_engine`) inside `wasmi` with `#![forbid(unsafe_code)]`, zero JIT, zero host network/filesystem/clock/env, hard fuel and memory caps, and per-invocation nonced taint tracking to crack ROT13 (`tr a-z n-za-m`), parameter slicing (`${u//Z/}`, `${u:1}`), shell functions/`awk`/`xargs`, XOR-packed `eval → child_process.execSync`, `fetch().then(eval)`, and prototype-constructor escapes.
 - **Unicode & HTML/Markdown evasion:** bidirectional overrides, ASCII-wedged zero-width characters (ignoring ordinary emoji ZWJ and Persian/Arabic ZWNJ), UTS #39 homoglyphs (including single-letter Cyrillic/Greek Windows switches like `/і`), fullwidth ASCII operators, Unicode modifier/compatibility CLI flags (`msiexec.exe -Q /paᶜKᵃGe`), CommonMark emphasis splits (`_curl_`, `**c**url`), HTML `<pre>` entities, and split inline tags.
 
 ## Security & Trust

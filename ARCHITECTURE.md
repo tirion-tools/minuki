@@ -100,7 +100,18 @@ Combines `Verdict × ActorProfile` into deterministic content and block actions:
 
 ---
 
-## 3. Verification & Release Gates
+## 3. Tier 2 Air-Gapped Wasm Honey-Sandbox (`minuki-sandbox`)
+
+`minuki-sandbox` is an optional sibling crate wired into `minuki-cli` behind `--features sandbox` (never compiled into `libminuki`, so offline consumers such as Graphein remain zero-Wasm).
+
+- **Host (`wasmi`, `#![forbid(unsafe_code)]`, zero JIT / zero RWX pages):** embeds two pure-Rust `wasm32-wasip1` guests compiled reproducibly from source via `build.rs` (`minuki-wasm-sh` 309 KB via `brush-parser`; `minuki-wasm-js` 2.8 MB via `boa_engine` without ICU).
+- **Zero host capabilities:** no real network, filesystem, environment, clock, or RNG access; deterministic Wasm fuel, linear memory, host-heap, event-count, and per-document segment (`max_segments_per_doc = 4`) caps.
+- **Unforgeable taint tracking:** per-invocation FNV-mixed nonced markers (`__MNK_T_<16hex>_<id>__`) returned by honey `fetch`/`curl`/`wget`/`nc`/`openssl` shims; closure-private taint tracking and locked `Function.prototype.constructor` in the JS guest.
+- **Unified Display & allowlist parity:** operates on `libminuki::extract_rendered_segments` and classifies resolved URLs via `libminuki::classify_url_with_config` (honoring `--allow-domain`), while re-inspecting unfolded `honey_exec` commands through Tier 1.
+
+---
+
+## 4. Verification & Release Gates
 
 - **Metamorphic variation suite (`tests/variations.rs`):** `8,200` checks across `display` (fences, HTML, emphasis, entities), `surround` (emoji/ZWJ, Persian ZWNJ, prose), `wrap` (`sudo`, `env`, `cmd /c`, `powershell -w hidden`, etc.), intra-command flag variations, and `pair` (harmless commands in the same script or adjacent block) — `0` failures.
 - **Corpus, hardening, proptest & fuzz smoke:** 151-case red-team/benign corpus, 39 hardening suites, 6 review regression suites (`reboot_repro`–`reboot_repro_5`, `allow_domains`), `proptest` invariants, and 2,000+ mutated fuzz inputs.
