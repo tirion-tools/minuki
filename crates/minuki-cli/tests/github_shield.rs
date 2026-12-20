@@ -195,8 +195,10 @@ fn mock_reputation_response(path: &str, kind: MockActorKind) -> (u16, &'static s
                 (
                     200,
                     r#"[
-                        {"type":"IssueCommentEvent","repo":{"name":"org-a/repo-1"},"created_at":"2026-12-18T11:58:00Z"},
-                        {"type":"IssueCommentEvent","repo":{"name":"org-b/repo-2"},"created_at":"2026-12-18T11:59:00Z"},
+                        {"type":"IssueCommentEvent","repo":{"name":"org-a/repo-1"},"created_at":"2026-12-18T11:56:00Z"},
+                        {"type":"IssueCommentEvent","repo":{"name":"org-b/repo-2"},"created_at":"2026-12-18T11:57:00Z"},
+                        {"type":"IssueCommentEvent","repo":{"name":"org-c/repo-3"},"created_at":"2026-12-18T11:58:00Z"},
+                        {"type":"IssueCommentEvent","repo":{"name":"org-d/repo-4"},"created_at":"2026-12-18T11:59:00Z"},
                         {"type":"IssueCommentEvent","repo":{"name":"tirion-tools/graphein"},"created_at":"2026-12-18T12:00:00Z"}
                     ]"#,
                 )
@@ -887,7 +889,7 @@ fn github_check_catches_gzipstream_powershell_comment_on_stable_rust() {
 }
 
 #[test]
-fn established_account_alarm_reports_only_without_deleting_or_blocking() {
+fn established_account_alarm_minimizes_without_deleting_or_blocking() {
     let server = MockGitHubServer::start_with_actor(204, MockActorKind::Established);
     let summary_file = std::env::temp_dir().join(format!(
         "minuki-summary-established-{}.md",
@@ -921,12 +923,13 @@ fn established_account_alarm_reports_only_without_deleting_or_blocking() {
     let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["report"]["verdict"], "alarm");
     assert_eq!(parsed["plan"]["actor_profile"], "established");
-    assert_eq!(parsed["execution"]["content_status"], "no_action");
+    // MR-07: Hide (minimize) Alarm comment even for Established accounts, NEVER delete or block!
+    assert_eq!(parsed["execution"]["content_status"], "minimized_as_spam");
     assert_eq!(parsed["execution"]["block_status"], "no_action");
-    assert!(
-        server.take_mutation_requests().is_empty(),
-        "established account must NOT be auto-deleted or auto-blocked"
-    );
+    let mutations = server.take_mutation_requests();
+    assert_eq!(mutations.len(), 1, "expected only GraphQL minimize, got {mutations:?}");
+    assert_eq!(mutations[0].method, "POST");
+    assert_eq!(mutations[0].path, "/graphql");
 
     let summary = std::fs::read_to_string(&summary_file).expect("summary written");
     assert!(summary.contains("Established"));
@@ -1097,7 +1100,7 @@ fn dry_run_performs_reputation_lookup_and_excludes_self_merged_prs() {
     // MR-08: Dry run still runs read-only actor lookup and resolves Established profile
     assert_eq!(parsed["actor"]["lookup_performed"], true);
     assert_eq!(parsed["plan"]["actor_profile"], "established");
-    assert_eq!(parsed["execution"]["content_status"], "dry_run: None");
+    assert_eq!(parsed["execution"]["content_status"], "dry_run: MinimizeSpam");
     // Zero mutating requests made
     assert!(server.take_mutation_requests().is_empty());
     // MR-07: PR search query excludes self-owned repos via `-user:`

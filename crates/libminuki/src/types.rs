@@ -61,6 +61,7 @@ pub enum Uncertainty {
     EvalBudgetExceeded,
     UndecodableEncodedPayload,
     UnresolvedDynamicTarget { interpreter: String },
+    PossibleMissedLink,
 }
 
 impl Uncertainty {
@@ -78,6 +79,9 @@ impl Uncertainty {
             }
             Uncertainty::UnresolvedDynamicTarget { interpreter } => {
                 format!("dynamic target passed to {interpreter} could not be resolved statically")
+            }
+            Uncertainty::PossibleMissedLink => {
+                "a single pipeline contains both a downloader and an interpreter, but no dataflow link was established (possible missed link)".to_string()
             }
         }
     }

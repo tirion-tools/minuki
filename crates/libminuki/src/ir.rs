@@ -68,22 +68,13 @@ impl NormalizedPath {
             && cleaned.as_bytes()[0].is_ascii_alphabetic()
             && cleaned.as_bytes()[1] == b':';
 
-        // If a known absolute cwd was set via `cd /tmp` and this is a plain relative path
-        // (not starting with `/`, drive letter, `~`, `$`, or `%`), resolve against `cwd`!
-        let combined = if !is_unix_abs
-            && !is_win_abs
-            && !cleaned.starts_with(['~', '$', '%'])
-            && let Some(base_cwd) = cwd
-        {
-            format!("{}/{}", base_cwd.trim_end_matches('/'), cleaned)
-        } else {
-            cleaned
-        };
+        // MR-30: Never use `cwd` from `cd` to manufacture an `Absolute` path that could later
+        // declare two paths *different* (since `cd` may fail, run in a subshell, or be overridden
+        // by `--output-dir` / `-P`). Track `after_cd` so relative paths after `cd` match cleanly.
+        let _ = cwd;
+        let combined = cleaned;
 
-        let is_abs = combined.starts_with('/')
-            || (combined.len() >= 2
-                && combined.as_bytes()[0].is_ascii_alphabetic()
-                && combined.as_bytes()[1] == b':');
+        let is_abs = is_unix_abs || is_win_abs;
 
         // Split and canonicalize `.` and `..` segments cleanly.
         let mut segments: Vec<&str> = Vec::new();
@@ -103,6 +94,15 @@ impl NormalizedPath {
                 continue;
             }
             segments.push(seg);
+        }
+
+        // Canonicalize macOS `/private/tmp/...` -> `/tmp/...` and `/private/var/...` -> `/var/...`
+        if is_unix_abs
+            && segments.len() >= 2
+            && segments[0] == "private"
+            && matches!(segments[1], "tmp" | "var")
+        {
+            segments.remove(0);
         }
 
         let basename = segments.pop()?.to_string();
@@ -381,6 +381,7 @@ struct WrittenEntry {
 }
 
 const MAX_WRITTEN_PER_BASENAME: usize = 64;
+const MAX_PRODUCERS_PER_VALUE: usize = 64;
 
 /// Complete behavioral model of one inspected command or document.
 #[derive(Debug, Clone, Default)]
@@ -389,11 +390,15 @@ pub(crate) struct BehaviorGraph {
     /// Incoming dataflow edges indexed by `to_effect` (`O(1)` lookup, prevents `O(n^4)` blowups).
     incoming: Vec<Vec<EffectId>>,
     pub extracted_urls: Vec<ExtractedUrl>,
+    seen_urls: HashSet<String>,
     pub decoded_payloads: Vec<String>,
     pub obfuscations: Vec<ObfuscationKind>,
     pub uncertainties: Vec<Uncertainty>,
     pub unfolded_snippets: Vec<String>,
-    /// Tracks ALL effects that produced each `ValueId` (multi-URL `curl u1 u2 | sh` links both!).
+    /// Safety net: set when a single pipeline contains both a downloader and an interpreter that
+    /// executes stdin, so `decide.rs` can report `PossibleMissedLink` if no link was established.
+    pub saw_dl_exec_pipeline: bool,
+    /// Tracks ALL effects that produced each `ValueId` (capped at 64, keeping untrusted first).
     value_producers: HashMap<ValueId, Vec<EffectId>>,
     /// Distinct `Write` effects indexed by basename (preserves multiple writes to the same path
     /// when their sources differ, while deduplicating identical repeated writes).
@@ -406,6 +411,80 @@ impl BehaviorGraph {
         let id = self.next_value_id;
         self.next_value_id = self.next_value_id.saturating_add(1);
         id
+    }
+
+    fn record_value_producer(&mut self, output: ValueId, eff_id: EffectId, is_allowlisted: bool) -> bool {
+        let list = self.value_producers.entry(output).or_default();
+        if list.contains(&eff_id) {
+            return false;
+        }
+        if list.len() < MAX_PRODUCERS_PER_VALUE {
+            list.push(eff_id);
+            return false;
+        }
+        // MR-33: Cap producers per value at 64, never letting allowlisted decoys evict untrusted sources.
+        if !is_allowlisted
+            && let Some(pos) = list.iter().position(|&pid| {
+                matches!(
+                    &self.effects.get(pid).map(|e| &e.kind),
+                    Some(EffectKind::Fetch { source, .. }) if source.is_allowlisted()
+                )
+            })
+        {
+            list[pos] = eff_id;
+        }
+        true
+    }
+
+    /// Return ALL upstream `ValueId`s written to paths matching `path` (MR-29 unified lookup).
+    pub(crate) fn all_written_values(&self, path: &NormalizedPath) -> Vec<ValueId> {
+        let mut out = Vec::new();
+        if let Some(candidates) = self.written_by_basename.get(&path.basename) {
+            for w in candidates {
+                if w.path.matches(path)
+                    && let EffectKind::Write { input, .. } = &self.effects[w.effect_id].kind
+                    && !out.contains(input)
+                {
+                    out.push(*input);
+                }
+            }
+        }
+        out
+    }
+
+    /// Combine multiple upstream `ValueId`s into one `ValueId` linked to ALL their producers (MR-29).
+    pub(crate) fn merge_values(&mut self, vals: &[ValueId]) -> Option<ValueId> {
+        match vals.len() {
+            0 => None,
+            1 => Some(vals[0]),
+            _ => {
+                let merged = self.alloc_value();
+                let mut combined: Vec<EffectId> = Vec::new();
+                for &v in vals {
+                    if let Some(prods) = self.value_producers.get(&v) {
+                        for &pid in prods {
+                            if !combined.contains(&pid) {
+                                combined.push(pid);
+                            }
+                        }
+                    }
+                }
+                let mut hit_cap = false;
+                for pid in combined {
+                    let is_allow = matches!(
+                        self.effects.get(pid).map(|e| &e.kind),
+                        Some(EffectKind::Fetch { source, .. }) if source.is_allowlisted()
+                    );
+                    if self.record_value_producer(merged, pid, is_allow) {
+                        hit_cap = true;
+                    }
+                }
+                if hit_cap {
+                    self.record_uncertainty(Uncertainty::EvalBudgetExceeded);
+                }
+                Some(merged)
+            }
+        }
     }
 
     /// Compute a compact signature + allowlist flag for the upstream producer(s) of `input`.
@@ -421,29 +500,37 @@ impl BehaviorGraph {
                     if !source.is_allowlisted() {
                         all_allowlisted = false;
                     }
-                    let key = match source {
-                        FetchSource::Url(u) => u.normalized.clone(),
-                        FetchSource::RawSocket { host, port } => format!("tcp:{host}:{port}"),
-                        FetchSource::DnsTxt { label } => format!("dns:{label}"),
-                        FetchSource::UncShare { host, raw } => format!("smb:{host}:{raw}"),
-                        FetchSource::Finger { host } => format!("finger:{host}"),
-                        FetchSource::Dynamic { raw } => format!("dyn:{raw}"),
-                    };
-                    if !parts.contains(&key) {
-                        parts.push(key);
+                    if parts.len() < 8 {
+                        let key = match source {
+                            FetchSource::Url(u) => u.normalized.clone(),
+                            FetchSource::RawSocket { host, port } => format!("tcp:{host}:{port}"),
+                            FetchSource::DnsTxt { label } => format!("dns:{label}"),
+                            FetchSource::UncShare { host, raw } => format!("smb:{host}:{raw}"),
+                            FetchSource::Finger { host } => format!("finger:{host}"),
+                            FetchSource::Dynamic { raw } => format!("dyn:{raw}"),
+                        };
+                        if !parts.contains(&key) {
+                            parts.push(key);
+                        }
                     }
                 }
                 EffectKind::Decode { kind, .. } => {
                     all_allowlisted = false;
-                    parts.push(format!("dec:{kind}:{pid}"));
+                    if parts.len() < 8 {
+                        parts.push(format!("dec:{kind}:{pid}"));
+                    }
                 }
                 EffectKind::ReadSecret { label, .. } => {
                     all_allowlisted = false;
-                    parts.push(format!("sec:{label}"));
+                    if parts.len() < 8 {
+                        parts.push(format!("sec:{label}"));
+                    }
                 }
                 _ => {
                     all_allowlisted = false;
-                    parts.push(format!("eff:{pid}"));
+                    if parts.len() < 8 {
+                        parts.push(format!("eff:{pid}"));
+                    }
                 }
             }
         }
@@ -463,14 +550,19 @@ impl BehaviorGraph {
         for o in &obf {
             self.record_obfuscation(*o);
         }
-        let mut hit_write_cap = false;
+        let mut hit_cap = false;
         match &kind {
             EffectKind::Fetch { source, output, .. } => {
-                self.value_producers.entry(*output).or_default().push(id);
+                let is_allow = source.is_allowlisted();
+                if self.record_value_producer(*output, id, is_allow) {
+                    hit_cap = true;
+                }
                 self.record_fetch_source_url(source);
             }
             EffectKind::Decode { input, output, .. } => {
-                self.value_producers.entry(*output).or_default().push(id);
+                if self.record_value_producer(*output, id, false) {
+                    hit_cap = true;
+                }
                 if let Some(inp) = input
                     && let Some(prods) = self.value_producers.get(inp)
                 {
@@ -507,7 +599,7 @@ impl BehaviorGraph {
                         is_allowlisted_only,
                     });
                 } else {
-                    hit_write_cap = true;
+                    hit_cap = true;
                     // Never let allowlisted decoy writes evict or block an untrusted write.
                     if !is_allowlisted_only
                         && let Some(pos) = entry.iter().position(|w| w.is_allowlisted_only)
@@ -546,7 +638,9 @@ impl BehaviorGraph {
                 ExecTarget::UndecodedBlob => {}
             },
             EffectKind::ReadSecret { output, .. } => {
-                self.value_producers.entry(*output).or_default().push(id);
+                if self.record_value_producer(*output, id, false) {
+                    hit_cap = true;
+                }
             }
             EffectKind::Send { input, destination } => {
                 if let Some(inp) = input
@@ -564,7 +658,7 @@ impl BehaviorGraph {
             }
             EffectKind::Weaken { .. } | EffectKind::Hide { .. } => {}
         }
-        if hit_write_cap {
+        if hit_cap {
             self.record_uncertainty(Uncertainty::EvalBudgetExceeded);
         }
         self.effects.push(Effect {
@@ -631,11 +725,7 @@ impl BehaviorGraph {
     }
 
     pub(crate) fn record_url(&mut self, url: ExtractedUrl) {
-        if !self
-            .extracted_urls
-            .iter()
-            .any(|u| u.normalized == url.normalized)
-        {
+        if self.seen_urls.insert(url.normalized.clone()) {
             self.extracted_urls.push(url);
         }
     }
@@ -656,6 +746,13 @@ impl BehaviorGraph {
         if !payload.is_empty() && !self.decoded_payloads.contains(&payload) {
             self.decoded_payloads.push(payload);
         }
+    }
+
+    pub(crate) fn incoming_edges(&self, target_effect: EffectId) -> &[EffectId] {
+        self.incoming
+            .get(target_effect)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Return all ancestor effects reachable backward through `DataLink`s from `target_effect`.

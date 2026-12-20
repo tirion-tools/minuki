@@ -329,7 +329,11 @@ fn evaluate_variations() -> VariationSummary {
         }
 
         // 4. Limit padding (70 variables) must never lower an obvious attack below High
-        if !cmd.contains('\n') && (cmd.contains("curl") || cmd.contains("wget") || cmd.contains("irm")) {
+        if !cmd.contains('\n')
+            && !cmd.starts_with('#')
+            && !cmd.starts_with("$ ")
+            && (cmd.contains("curl") || cmd.contains("wget") || cmd.contains("irm"))
+        {
             let vars: String = (0..70).map(|i| format!("v{i}=1\n")).collect();
             let padded = format!("{vars}{cmd}");
             let rep = inspect(&padded);

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::allowlist::{
@@ -76,7 +77,7 @@ pub fn defang_url(url: &str) -> String {
 /// Extract normalized URLs and bare-domain arguments to download primitives.
 pub(crate) fn extract_urls(text: &str) -> Vec<ExtractedUrl> {
     let mut results: Vec<ExtractedUrl> = Vec::new();
-    let mut seen_norm: Vec<String> = Vec::new();
+    let mut seen_norm: HashSet<String> = HashSet::new();
 
     // 1. Explicit scheme URLs (`http://`, `https://`, `ftp://`)
     extract_explicit_urls(text, &mut results, &mut seen_norm);
@@ -93,7 +94,7 @@ pub(crate) fn extract_urls(text: &str) -> Vec<ExtractedUrl> {
 fn extract_explicit_urls(
     text: &str,
     results: &mut Vec<ExtractedUrl>,
-    seen_norm: &mut Vec<String>,
+    seen_norm: &mut HashSet<String>,
 ) {
     let lower = text.to_ascii_lowercase();
     let mut pos = 0;
@@ -112,8 +113,7 @@ fn extract_explicit_urls(
         let raw = trim_url_trailing(&text[start..end]);
         if raw.len() > scheme_len {
             if let Some(item) = classify_url(raw, None) {
-                if !seen_norm.contains(&item.normalized) {
-                    seen_norm.push(item.normalized.clone());
+                if seen_norm.insert(item.normalized.clone()) {
                     results.push(item);
                 }
             }
@@ -136,7 +136,7 @@ fn find_next_scheme(lower: &str) -> Option<(usize, usize)> {
 fn extract_bare_download_targets(
     text: &str,
     results: &mut Vec<ExtractedUrl>,
-    seen_norm: &mut Vec<String>,
+    seen_norm: &mut HashSet<String>,
 ) {
     // Tokenize loosely on whitespace and grouping chars `( ) , ; |`
     let tokens: Vec<&str> = text
@@ -162,8 +162,7 @@ fn extract_bare_download_targets(
             if !target.contains("://") && looks_like_bare_host_or_url(target) {
                 let raw_target = &tok[3..];
                 if let Some(item) = classify_url(raw_target, Some("http")) {
-                    if !seen_norm.contains(&item.normalized) {
-                        seen_norm.push(item.normalized.clone());
+                    if seen_norm.insert(item.normalized.clone()) {
                         results.push(item);
                     }
                 }
@@ -202,7 +201,10 @@ fn extract_bare_download_targets(
                     || matches!(
                         cand_lower.as_str(),
                         "-o" | "--output"
+                            | "--output-dir"
                             | "--output-document"
+                            | "-p"
+                            | "--directory-prefix"
                             | "-h"
                             | "--header"
                             | "-a"
@@ -234,8 +236,7 @@ fn extract_bare_download_targets(
                 if let Some((_, host_after_at)) = cand.split_once('@') {
                     if looks_like_bare_host_or_url(host_after_at) {
                         if let Some(item) = classify_url(host_after_at, Some("finger")) {
-                            if !seen_norm.contains(&item.normalized) {
-                                seen_norm.push(item.normalized.clone());
+                            if seen_norm.insert(item.normalized.clone()) {
                                 results.push(item);
                             }
                         }
@@ -245,8 +246,7 @@ fn extract_bare_download_targets(
             }
             if looks_like_bare_host_or_url(cand) {
                 if let Some(item) = classify_url(cand, Some("http")) {
-                    if !seen_norm.contains(&item.normalized) {
-                        seen_norm.push(item.normalized.clone());
+                    if seen_norm.insert(item.normalized.clone()) {
                         results.push(item);
                     }
                 }
@@ -259,7 +259,7 @@ fn extract_bare_download_targets(
 fn extract_unc_targets(
     text: &str,
     results: &mut Vec<ExtractedUrl>,
-    seen_norm: &mut Vec<String>,
+    seen_norm: &mut HashSet<String>,
 ) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -282,8 +282,7 @@ fn extract_unc_targets(
                         if looks_like_bare_host_or_url(host_clean) && !is_private_unc_host(host_clean) {
                             let target = format!("{}/{}", host_clean, share_rest.replace('\\', "/"));
                             if let Some(item) = classify_url(&target, Some("smb")) {
-                                if !seen_norm.contains(&item.normalized) {
-                                    seen_norm.push(item.normalized.clone());
+                                if seen_norm.insert(item.normalized.clone()) {
                                     results.push(item);
                                 }
                             }

@@ -51,6 +51,10 @@ pub(crate) fn decide(
     // ------------------------------------------------------------------------
     let mut saw_linked_remote_run = false;
     let mut saw_allowlisted_clean_run = false;
+    // Deduplicate identical `Run` effects (same incoming edges, interpreter, and obfuscations)
+    // so repeating `sh a` 4,500 times after a multi-URL fetch runs upstream traversal once (MR-33).
+    let mut seen_run_sigs: std::collections::HashSet<(&[EffectId], &str, &[ObfuscationKind])> =
+        std::collections::HashSet::new();
 
     for (eff_id, effect) in graph.effects.iter().enumerate() {
         let EffectKind::Run {
@@ -106,6 +110,14 @@ pub(crate) fn decide(
             }
 
             ExecTarget::Value(_) | ExecTarget::Path(_) => {
+                let sig = (
+                    graph.incoming_edges(eff_id),
+                    interpreter.as_str(),
+                    effect.obfuscations.as_slice(),
+                );
+                if !seen_run_sigs.insert(sig) {
+                    continue;
+                }
                 let ancestors = graph.upstream_effects(eff_id);
                 let mut chain_ids: Vec<EffectId> = Vec::with_capacity(ancestors.len() + 1);
                 chain_ids.push(eff_id);
@@ -359,6 +371,20 @@ pub(crate) fn decide(
     }
 
     // ------------------------------------------------------------------------
+    // 5c. Safety net: if a single pipeline contained both a downloader and an
+    //     unlinked shell/exec stage, report `PossibleMissedLink` (report-only
+    //     for all accounts) instead of silently returning `Clean`.
+    // ------------------------------------------------------------------------
+    if graph.saw_dl_exec_pipeline
+        && !saw_linked_remote_run
+        && !saw_allowlisted_clean_run
+        && !findings.iter().any(|f| f.severity >= Severity::High)
+        && !uncertainties.contains(&Uncertainty::PossibleMissedLink)
+    {
+        uncertainties.push(Uncertainty::PossibleMissedLink);
+    }
+
+    // ------------------------------------------------------------------------
     // 6. Compute final Verdict, Severity, and plain-language summary
     // ------------------------------------------------------------------------
     let max_finding_sev = findings
@@ -436,6 +462,9 @@ fn emit_remote_run_finding(
 ) {
     let mut hosts: Vec<String> = Vec::new();
     for s in sources {
+        if hosts.len() >= 8 {
+            break;
+        }
         if let Some(h) = s.defanged_host()
             && !hosts.contains(&h)
         {
@@ -498,6 +527,14 @@ fn emit_remote_run_finding(
     }
 }
 
+/// Tightened MR-10/MR-31 fallback scan executed ONLY when a parse/eval/truncation limit was hit.
+/// Never pairs unrelated commands on separate lines — requires either:
+/// 1. A self-executing remote LOLBin (`mshta`, `msiexec`, `regsvr32`, `rundll32`, `osascript`) on
+///    the same line as a non-allowlisted URL, OR
+/// 2. A download tool and an execution sink in the **same pipeline** (`|`) targeting an untrusted
+///    URL (including bare domains like `drop.example/a`) or a dynamic `$var` operand, OR
+/// 3. A download tool saving an untrusted URL to an explicit filename `<f>` and a later line
+///    executing that **exact same filename** `<f>`.
 fn cheap_limit_fallback_scan(text: &str) -> Option<(String, &'static str, &'static str)> {
     const SELF_EXEC_TOOLS: &[&str] = &["mshta", "msiexec", "regsvr32", "rundll32", "osascript"];
     const DOWNLOAD_TOOLS: &[&str] = &[
@@ -545,33 +582,97 @@ fn cheap_limit_fallback_scan(text: &str) -> Option<(String, &'static str, &'stat
         false
     };
 
-    // Scan lines (plus a 2-line window for two-step `x='curl ... | sh'\neval "$x"` / `curl -so a u\nsh a`).
-    let lines: Vec<&str> = text.lines().collect();
-    for (idx, line) in lines.iter().enumerate() {
-        let low = line.to_ascii_lowercase();
-        if !low.contains("://") {
+    // Track explicit downloaded filenames `(basename, host_str, dl_tool)` so we only match when
+    // a later line executes that exact same filename (never `> d.json` + `bash build.sh`!).
+    let mut saved_files: Vec<(String, String, &'static str)> = Vec::new();
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let urls = crate::urls::extract_urls(line);
-        let Some(untrusted) = urls
+        let low = trimmed.to_ascii_lowercase();
+
+        // 1. Check whether this line runs a previously downloaded filename (`sh a`, `bash a`, `./a`)
+        if !saved_files.is_empty() {
+            let tokens: Vec<&str> = low
+                .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|'))
+                .filter(|t| !t.is_empty())
+                .collect();
+            for (fname, host_str, dl) in &saved_files {
+                let ran_file = tokens.windows(2).any(|w| {
+                    let cmd_b = w[0].rsplit('/').next().unwrap_or(w[0]);
+                    let arg_b = w[1]
+                        .trim_matches(|c| matches!(c, '"' | '\'' | '<'))
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("");
+                    EXEC_SINKS.contains(&cmd_b) && arg_b == fname.as_str()
+                }) || tokens.iter().any(|t| {
+                    (t.starts_with("./") || t.starts_with('/'))
+                        && t.rsplit('/').next().unwrap_or("") == fname.as_str()
+                });
+                if ran_file {
+                    return Some((host_str.clone(), *dl, "saved script"));
+                }
+            }
+        }
+
+        let urls = crate::urls::extract_urls(trimmed);
+        let untrusted = urls
             .iter()
-            .find(|u| u.classification != crate::types::UrlClassification::Allowlisted)
-        else {
-            continue;
-        };
-        let host_str = defang_host(&untrusted.host);
+            .find(|u| u.classification != crate::types::UrlClassification::Allowlisted);
 
-        if let Some(&tool) = SELF_EXEC_TOOLS.iter().find(|&&t| contains_word(&low, t)) {
-            return Some((host_str, tool, tool));
+        // 2. Self-executing LOLBin on the same line as an untrusted URL
+        if let Some(u) = untrusted
+            && let Some(&tool) = SELF_EXEC_TOOLS.iter().find(|&&t| contains_word(&low, t))
+        {
+            return Some((defang_host(&u.host), tool, tool));
         }
 
+        // 3. Same-pipeline download -> exec (`curl ... | sh`, `curl -s drop.example/a | sh`,
+        //    `curl -s $u | sh`, `x='curl -s http://... | sh'`)
         if let Some(&dl) = DOWNLOAD_TOOLS.iter().find(|&&t| contains_word(&low, t)) {
-            // Check current line and next 2 lines for an execution sink
-            let window = lines[idx..(idx + 3).min(lines.len())]
-                .join("\n")
-                .to_ascii_lowercase();
-            if let Some(&sink) = EXEC_SINKS.iter().find(|&&s| contains_word(&window, s)) {
-                return Some((host_str, dl, sink));
+            if let Some((pipe_lhs, pipe_rhs)) = low.split_once('|') {
+                // Ignore `||` logical OR as a pipe
+                if !pipe_rhs.starts_with('|')
+                    && contains_word(pipe_lhs, dl)
+                    && let Some(&sink) = EXEC_SINKS.iter().find(|&&s| contains_word(pipe_rhs, s))
+                {
+                    let has_dynamic_var = pipe_lhs.contains('$');
+                    if let Some(u) = untrusted {
+                        return Some((defang_host(&u.host), dl, sink));
+                    }
+                    if has_dynamic_var && urls.is_empty() {
+                        return Some(("an unverified source".to_string(), dl, sink));
+                    }
+                }
+            }
+
+            // 4. Record explicit saved filename (`-o <file>`, `-O <file>`, `> <file>`, `-OutFile <file>`)
+            if let Some(u) = untrusted {
+                let host_str = defang_host(&u.host);
+                let toks: Vec<&str> = low.split_whitespace().collect();
+                for (ti, &tok) in toks.iter().enumerate() {
+                    let is_out_flag = matches!(tok, "-o" | "--output" | "-outfile" | ">")
+                        || (dl == "curl"
+                            && tok.starts_with('-')
+                            && !tok.starts_with("--")
+                            && tok.ends_with('o')
+                            && tok.len() > 2);
+                    if is_out_flag
+                        && let Some(&next) = toks.get(ti + 1)
+                        && let Some(bname) = next
+                            .trim_matches(|c| matches!(c, '"' | '\'' | ';'))
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    {
+                        if saved_files.len() < 32 {
+                            saved_files.push((bname.to_string(), host_str.clone(), dl));
+                        }
+                    }
+                }
             }
         }
     }
