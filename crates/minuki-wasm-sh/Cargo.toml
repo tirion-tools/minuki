@@ -1,0 +1,19 @@
+[package]
+name = "minuki-wasm-sh"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+brush-parser = { version = "0.5.0", default-features = false }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

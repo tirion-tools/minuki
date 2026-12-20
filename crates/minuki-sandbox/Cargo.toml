@@ -1,0 +1,20 @@
+[package]
+name = "minuki-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Air-gapped Tier 2 Wasm honey-sandbox (wasmi + pure-Rust POSIX shell & Boa JS VM) for Minuki"
+
+[features]
+default = ["posix", "js"]
+posix = []
+js = []
+
+[dependencies]
+libminuki.workspace = true
+wasmi = "2.0"
+
+[dev-dependencies]
+flate2.workspace = true
+serde_json.workspace = true
