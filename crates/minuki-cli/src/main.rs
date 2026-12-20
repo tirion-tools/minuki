@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod github;
+mod hooks;
 mod policy;
 mod reputation;
 
@@ -142,6 +143,43 @@ enum Commands {
         /// Number of iterations per sample
         #[arg(short, long, default_value_t = 500)]
         iterations: usize,
+    },
+
+    /// Print the Enter-key pre-exec shell hook script for a shell
+    HookScript {
+        /// Target shell
+        #[arg(value_enum)]
+        shell: hooks::HookShell,
+
+        /// Explicit path or name of the minuki binary to invoke (defaults to `minuki`)
+        #[arg(long, default_value = "minuki")]
+        bin: String,
+    },
+
+    /// Install Enter-key pre-exec shell hooks into user shell profiles (idempotent)
+    InstallHooks {
+        /// Target shell(s) (defaults to detected installed shells)
+        #[arg(long = "shell", value_enum)]
+        shells: Vec<hooks::HookShell>,
+
+        /// Explicit path or name of the minuki binary to invoke (defaults to `minuki`)
+        #[arg(long, default_value = "minuki")]
+        bin: String,
+
+        /// Print planned changes without modifying any profile file
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Remove Minuki Enter-key shell hooks cleanly from user shell profiles
+    UninstallHooks {
+        /// Target shell(s) (defaults to all known shells)
+        #[arg(long = "shell", value_enum)]
+        shells: Vec<hooks::HookShell>,
+
+        /// Print planned removals without modifying any profile file
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -394,6 +432,90 @@ fn main() -> ExitCode {
 
         Commands::Bench { iterations } => {
             run_bench(iterations.max(1));
+            ExitCode::SUCCESS
+        }
+
+        Commands::HookScript { shell, bin } => {
+            println!("{}", hooks::render_hook_script(shell, &bin));
+            ExitCode::SUCCESS
+        }
+
+        Commands::InstallHooks {
+            shells,
+            bin,
+            dry_run,
+        } => {
+            let Some(home) = hooks::detect_home_dir() else {
+                eprintln!("minuki: could not determine home directory (HOME / USERPROFILE unset)");
+                return ExitCode::from(1);
+            };
+            let targets = if shells.is_empty() {
+                hooks::detect_installed_shells(&home)
+            } else {
+                shells
+            };
+            for sh in targets {
+                let path = hooks::default_hook_path(sh, &home);
+                match hooks::install_hook_to_path(sh, &path, &bin, dry_run) {
+                    Ok(_) => {
+                        if dry_run {
+                            println!(
+                                "[dry-run] would install {} hook into {}",
+                                sh.name(),
+                                path.display()
+                            );
+                        } else {
+                            println!("Installed {} hook into {}", sh.name(), path.display());
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("minuki: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            if !dry_run {
+                println!("Restart your shell (or source your profile) to activate Enter-key protection.");
+            }
+            ExitCode::SUCCESS
+        }
+
+        Commands::UninstallHooks { shells, dry_run } => {
+            let Some(home) = hooks::detect_home_dir() else {
+                eprintln!("minuki: could not determine home directory (HOME / USERPROFILE unset)");
+                return ExitCode::from(1);
+            };
+            let targets = if shells.is_empty() {
+                vec![
+                    hooks::HookShell::Bash,
+                    hooks::HookShell::Zsh,
+                    hooks::HookShell::Fish,
+                    hooks::HookShell::Powershell,
+                ]
+            } else {
+                shells
+            };
+            for sh in targets {
+                let path = hooks::default_hook_path(sh, &home);
+                match hooks::uninstall_hook_from_path(&path, dry_run) {
+                    Ok(true) => {
+                        if dry_run {
+                            println!(
+                                "[dry-run] would remove {} hook from {}",
+                                sh.name(),
+                                path.display()
+                            );
+                        } else {
+                            println!("Removed {} hook from {}", sh.name(), path.display());
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!("minuki: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
             ExitCode::SUCCESS
         }
     }
