@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod engine;
 mod platform;
 
@@ -63,6 +65,17 @@ enum Commands {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    {
+        // Attach to parent terminal when invoked interactively (e.g. `minuki-guard test-clip`),
+        // while staying completely windowless when auto-started via HKCU\...\Run.
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+
     let cli = Cli::parse();
 
     match cli.command.unwrap_or(Commands::Run {

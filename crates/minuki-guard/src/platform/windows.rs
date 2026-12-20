@@ -10,7 +10,9 @@ use windows_sys::Win32::System::DataExchange::{
     RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -88,9 +90,12 @@ unsafe fn read_clipboard_unicode(hwnd: HWND, exclude_fmts: &[u32]) -> Option<Str
         if ptr.is_null() {
             return None;
         }
+        // Bound scan strictly by GlobalSize(handle) so a non-NUL-terminated clipboard block
+        // from a hostile app can never cause an out-of-bounds read.
+        let alloc_bytes = unsafe { GlobalSize(handle) };
+        let max_u16 = (alloc_bytes / std::mem::size_of::<u16>()).min(65_536);
         let mut len = 0usize;
-        // Hard cap at 65,536 UTF-16 code units (~128 KiB) to stay bounded on giant copies.
-        while len < 65_536 && unsafe { *ptr.add(len) } != 0 {
+        while len < max_u16 && unsafe { *ptr.add(len) } != 0 {
             len += 1;
         }
         let slice = unsafe { std::slice::from_raw_parts(ptr, len) };

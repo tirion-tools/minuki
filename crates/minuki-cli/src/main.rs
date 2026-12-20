@@ -436,6 +436,10 @@ fn main() -> ExitCode {
         }
 
         Commands::HookScript { shell, bin } => {
+            if let Err(err) = hooks::validate_minuki_bin(&bin) {
+                eprintln!("minuki: {err}");
+                return ExitCode::from(1);
+            }
             println!("{}", hooks::render_hook_script(shell, &bin));
             ExitCode::SUCCESS
         }

@@ -59,10 +59,10 @@ pub fn control_socket_path() -> PathBuf {
     if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir).join("minuki-guard.sock");
     }
-    env::temp_dir().join(format!(
-        "minuki-guard-{}.sock",
-        env::var("USER").unwrap_or_else(|_| "user".into())
-    ))
+    let user = env::var("USER").unwrap_or_else(|_| "user".into());
+    env::temp_dir()
+        .join(format!("minuki-guard-{user}"))
+        .join("control.sock")
 }
 
 pub fn send_control(cmd: ControlCommand) -> Result<String, String> {
@@ -88,7 +88,24 @@ pub fn send_control(cmd: ControlCommand) -> Result<String, String> {
 
 fn spawn_control_server(shared: Arc<Mutex<SharedState>>) -> Result<PathBuf, String> {
     let sock = control_socket_path();
-    let _ = fs::remove_file(&sock);
+    // Create private 0o700 parent directory when falling back to /tmp so no TOCTOU window exists.
+    if let Some(parent) = sock.parent()
+        && env::var_os("XDG_RUNTIME_DIR").is_none()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to chmod {}: {e}", parent.display()))?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&sock) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to bind control socket over symlink {}",
+                sock.display()
+            ));
+        }
+        let _ = fs::remove_file(&sock);
+    }
     let listener = UnixListener::bind(&sock)
         .map_err(|e| format!("failed to bind control socket {}: {e}", sock.display()))?;
     let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
@@ -691,16 +708,23 @@ fn try_run_wayland(cfg: GuardConfig) -> Result<(), WaylandExit> {
 
         let _ = queue.dispatch_pending(&mut state);
         if let Some(offer) = state.pending_offer.take() {
-            // Read clipboard text over an OS pipe via std::io::pipe() (Rust 1.87+ safe std!)
+            // Read clipboard text over an OS pipe with a strict 200 ms timeout so a stalled or
+            // hostile Wayland clipboard owner can never hang the daemon.
             if let Ok((mut rx, tx)) = std::io::pipe() {
                 offer.receive("text/plain;charset=utf-8".to_string(), tx.as_fd());
                 let _ = conn.flush();
-                // Close our copy of the write end so read_to_end gets EOF once compositor closes its fd.
                 drop(tx);
-                let mut buf = Vec::new();
-                let _ = (&mut rx)
-                    .take((DEFAULT_MAX_CLIPBOARD_BYTES + 1) as u64)
-                    .read_to_end(&mut buf);
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = (&mut rx)
+                        .take((DEFAULT_MAX_CLIPBOARD_BYTES + 1) as u64)
+                        .read_to_end(&mut buf);
+                    let _ = done_tx.send(buf);
+                });
+                let buf = done_rx
+                    .recv_timeout(Duration::from_millis(200))
+                    .unwrap_or_default();
                 offer.destroy();
                 if let Ok(text) = String::from_utf8(buf) {
                     let action = shared
