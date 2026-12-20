@@ -37,6 +37,7 @@ pub(crate) fn run_behavior_engine(input: &str, raw_cfg: &InspectConfig) -> Repor
 
     let lures = detect_lures(&doc.rendered_text, &doc.prose_text, &doc.normalized_raw);
     let mut env = EvalEnv::default();
+    env.extra_allowlist = cfg.extra_allowlist.clone();
     let mut graph = BehaviorGraph::default();
     if !doc.unicode_signals.is_empty() && !doc.rendered_text.is_empty() {
         graph.unfolded_snippets.push(doc.rendered_text.clone());
