@@ -31,10 +31,31 @@ GitHub's default `GITHUB_TOKEN` can minimize or delete comments, close and lock 
 
 If `MINUKI_BLOCK_TOKEN` is omitted, Minuki still moderates the comment or thread and logs a warning that it could not block the account.
 
-## 3. Enforcement Behavior
+## 3. Optional: Trust Your Own Project Installer (`allow-domains`)
 
-| Static + Behavioral Verdict | Non-Maintainer (`NONE`, `FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`) | Maintainer (`OWNER`, `MEMBER`, `COLLABORATOR`) |
-| --- | --- | --- |
-| **Critical** (`R1` obfuscated download-and-exec, `R2` malicious `-enc`, `R4` ClickFix + download-and-exec, or `R3` posted `< 90s` after parent opened) | **Minimize comment/review as `SPAM`**, or delete comments with `critical-action: delete` (issues, PRs, and discussions are closed + locked). Block user only with `block-user: "true"`. Write defanged IOC & Trust & Safety report to Job Summary. | **Bypassed** (never deleted or blocked; logged as warning) |
-| **High** (unobfuscated untrusted `curl \| sh` / `irm \| iex` posted `> 90s` later, or opened as an untrusted spam issue/PR/discussion) | **Minimize comment/review as `SPAM`** (or close + lock spam issue/PR/discussion for untrusted accounts; no auto-block; maintainer reviews). | **Bypassed** |
-| **Medium / Low / Info** (including allowlisted official installers like `rustup`, Homebrew, `uv`, Docker) | No action | No action |
+If your repository documents an official installer hosted on your own domain or release path (for example `curl -fsSL https://get.mytool.dev/install.sh | sh`), pass `allow-domains` so unobfuscated references stay `Clean` while obfuscated or evasion-flagged commands are still caught:
+
+```yaml
+- name: Inspect and neutralize ClickFix / malware replies
+  uses: tirion-tools/minuki@v0.1.0
+  with:
+    github-token: ${{ secrets.GITHUB_TOKEN }}
+    allow-domains: |
+      get.mytool.dev
+      raw.githubusercontent.com/acme/mytool
+      github.com/acme/mytool/releases
+```
+
+Bare shared hosting domains (`raw.githubusercontent.com`, `github.com`, `gist.githubusercontent.com`, `cdn.jsdelivr.net`, etc.) without a scoped owner/repo path are ignored, as are commit hashes, pull request refs, comment attachments, and plain `http://` URLs.
+
+## 4. Enforcement Behavior
+
+Actor-substance checks run **only** on flagged non-maintainer events (zero extra API calls on `Clean` comments), store nothing, and degrade safely to `Unknown` on API errors. Reputation never acts alone on a `Clean` comment, and good history never clears an `Alarm`.
+
+| `libminuki` Verdict | `Maintainer` (`OWNER`/`MEMBER`/`COLLABORATOR`) | `Established` | `LowHistory` / `Unknown` | `BotLike` |
+| --- | --- | --- | --- | --- |
+| **Alarm** *(obfuscated/hidden download-and-exec, ClickFix lure + download, credential exfil)* | Warn in summary only | Minimize comment/review as `SPAM` (never auto-deletes or blocks) | Minimize as `SPAM` (or `delete` with `critical-action: delete`) / close + lock spam thread | Minimize/delete + close + lock + block user (only if `block-user: "true"`) |
+| **Suspicious** *(unobfuscated untrusted download-and-exec or standalone tampering)* | Warn in summary only | Report in summary only | Minimize comment/review as `SPAM`; report-only on issues, PRs, and discussions (never auto-blocks) | Minimize comment/review as `SPAM`; report-only on issues, PRs, and discussions |
+| **Archive-password lure** *(untrusted archive/file-host link + nearby password)* | Warn in summary only | Report in summary only | Report in summary only | Report in summary only |
+| **Uncertain** *(parse/eval limit hit or truncated input; `possible_missed_link` is always report-only)* | No action | No action | Report in summary only | Minimize as `SPAM` for review (report-only for `possible_missed_link`; never deletes or blocks) |
+| **Clean** *(including allowlisted official installers and configured `allow-domains`)* | No action | No action | No action | No action |
