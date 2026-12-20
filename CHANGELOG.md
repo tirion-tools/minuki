@@ -2,6 +2,19 @@
 
 All notable changes to Minuki are documented here.
 
+## v0.4.0 — Sandboxed Signed Updater, Ubuntu `.deb`, & Windows Installer
+
+Adds cryptographically signed updates and native Ubuntu/Windows installers while keeping `minuki-guard` strictly offline (`PrivateNetwork=yes`):
+
+- **Sandboxed Signed Updater (`minuki update`, `minuki install-updater`, `minuki uninstall-updater`):**
+  - Pure-Rust Ed25519 manifest signature + streaming SHA-256 verification using `ring` (already in `Cargo.lock`, zero new dependencies, `#![forbid(unsafe_code)]`) with domain separation (`minuki-release-manifest-v1\n`), strict SemVer anti-rollback, HTTPS-only GitHub host allowlisting across manual redirects, byte caps, symlink refusal, private `0o700` staging, pre-swap `--version` smoke test, and atomic swap with rollback.
+  - Detects Ubuntu `.deb` (`dpkg-query -S`) installs and downloads/verifies the signed `.deb` into `~/.cache/minuki/` without mutating `/usr/bin`.
+  - Default weekly updater timer (`minuki install-updater --mode check`) notifies without writing binaries; Linux `systemd --user` unit runs with `ProtectSystem=strict`, `ReadOnlyPaths=-%h/.local/bin`, `UnsetEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY`, `MemoryDenyWriteExecute=yes`, and `NoNewPrivileges=yes`.
+- **Native Ubuntu `.deb` & Windows Inno Setup `.exe` Release Installers:**
+  - `packaging/linux/build-deb.sh` packages `minuki_<ver>_amd64.deb` with `/usr/bin/minuki`, `/usr/bin/minuki-guard`, hardened `systemd --user` units (`minuki-guard.service`, `minuki-update.service`, `minuki-update.timer`), and `runuser`-hardened `postinst`/`prerm`.
+  - `packaging/windows/minuki.iss` builds user-scope `minuki-<ver>-windows-x86_64-setup.exe` in Windows CI and Release (zero UAC/admin required, optional autostart, PowerShell Enter-key hook, and weekly check-only update task).
+  - Isolated post-build `sign-manifest` release job signs all Linux + Windows binaries and installers into a unified Ed25519-signed release manifest (`minuki-v<ver>-manifest.json` + `.sig`) with SLSA provenance attestations.
+
 ## v0.3.0 — Installable Desktop Protection (`minuki-guard` & Shell Hooks)
 
 Adds 100% offline local workstation protection for Linux and Windows alongside the GitHub Repo Shield:

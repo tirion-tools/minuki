@@ -1,5 +1,10 @@
 # Roadmap
 
+## Shipped (`v0.4.0` Sandboxed Signed Updater & Native Installers)
+
+- **Sandboxed signed updater (`minuki update` / `minuki install-updater`):** Ed25519-signed release manifests verified in pure Rust (`ring`, `#![forbid(unsafe_code)]`, zero new deps) with anti-rollback SemVer checks, HTTPS GitHub host allowlisting, symlink refusal, atomic swap + rollback, `.deb`-aware verification, and hardened weekly `systemd --user` / Windows Task Scheduler checks — while `minuki-guard` stays 100% offline (`PrivateNetwork=yes`).
+- **Native Ubuntu `.deb` & Windows `.exe` installers:** Automated `minuki_<ver>_amd64.deb` and user-scope Inno Setup `minuki-<ver>-windows-x86_64-setup.exe` published on every release with SHA-256, Ed25519 manifest signatures, and SLSA build provenance attestations.
+
 ## Shipped (`v0.3.0` Desktop Clipboard & Shell Protection)
 
 - **Installable Desktop Clipboard Guard (`minuki-guard`):** 100% offline, event-driven Linux (X11 `x11rb` XFixes + Wayland `data-control`, `systemd --user` with `PrivateNetwork=yes`) and Windows (`AddClipboardFormatListener` + `Shell_NotifyIconW` tray + user-scope Inno Setup `.iss`) clipboard guard with password-manager exclusions, automatic quarantine + timed restore, POSIX-only Wasm sandbox support, and SLSA-attested Linux + Windows release binaries.
