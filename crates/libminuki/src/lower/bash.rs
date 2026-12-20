@@ -151,7 +151,23 @@ fn lower_node_inner(
 
         "program" | "compound_statement" | "subshell" | "do_group" | "if_statement"
         | "while_statement" | "function_definition" | "ERROR" => {
+            let is_subshell = node.kind() == "subshell";
             let child_piped = piped_out && node.kind() != "program";
+            // MR-32: Propagate piped stdin into groups/subshells/loops (`curl ... | (cd /tmp; sh)`,
+            // `curl ... | { sh; }`, `curl ... | while read l; do eval "$l"; done`).
+            // MR-30: Isolate `cd` inside subshells `(cd /opt)` so it doesn't leak outside.
+            let prev_stdin = if node.kind() != "program" && stdin_val.is_some() {
+                let prev = env.inherited_stdin.clone();
+                env.inherited_stdin = stdin_val.map(|v| (v, stdin_text.clone()));
+                Some(prev)
+            } else {
+                None
+            };
+            let prev_cwd = if is_subshell {
+                Some((env.cwd.clone(), env.saw_cd))
+            } else {
+                None
+            };
             let mut cursor = node.walk();
             let mut last = (None, None);
             for child in node.named_children(&mut cursor) {
@@ -167,10 +183,24 @@ fn lower_node_inner(
                     graph,
                 );
             }
+            if let Some(prev) = prev_stdin {
+                env.inherited_stdin = prev;
+            }
+            if let Some((cwd, saw_cd)) = prev_cwd {
+                env.cwd = cwd;
+                env.saw_cd = saw_cd;
+            }
             last
         }
 
         "list" => {
+            let prev_stdin = if stdin_val.is_some() {
+                let prev = env.inherited_stdin.clone();
+                env.inherited_stdin = stdin_val.map(|v| (v, stdin_text.clone()));
+                Some(prev)
+            } else {
+                None
+            };
             let mut cursor = node.walk();
             let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
             let mut last = (None, None);
@@ -188,6 +218,9 @@ fn lower_node_inner(
                     graph,
                 );
             }
+            if let Some(prev) = prev_stdin {
+                env.inherited_stdin = prev;
+            }
             last
         }
 
@@ -197,7 +230,9 @@ fn lower_node_inner(
             let unfolded_before = graph.unfolded_snippets.len();
             let mut cur_val = stdin_val;
             let mut cur_text = stdin_text;
+            let mut saw_fetch_in_pipe = false;
             for (idx, stage) in stages.iter().enumerate() {
+                let effects_before = graph.effects.len();
                 let has_next = idx + 1 < stages.len() || piped_out;
                 let (nv, nt) = lower_node(
                     *stage,
@@ -210,6 +245,21 @@ fn lower_node_inner(
                     env,
                     graph,
                 );
+                let stage_added_fetch = graph.effects[effects_before..]
+                    .iter()
+                    .any(|e| matches!(e.kind, EffectKind::Fetch { .. }));
+                let stage_added_run = graph.effects[effects_before..]
+                    .iter()
+                    .any(|e| matches!(e.kind, EffectKind::Run { .. }));
+                if saw_fetch_in_pipe && !stage_added_run && nv.is_none() {
+                    let stage_raw = node_text(*stage, src).to_ascii_lowercase();
+                    if stage_looks_like_unlinked_exec_sink(&stage_raw) {
+                        graph.saw_dl_exec_pipeline = true;
+                    }
+                }
+                if stage_added_fetch {
+                    saw_fetch_in_pipe = true;
+                }
                 cur_val = nv;
                 cur_text = nt;
             }
@@ -1180,6 +1230,41 @@ fn find_dev_tcp_in_raw(raw: &str) -> Option<(String, String)> {
         }
     }
     None
+}
+
+/// Safety-net heuristic for a pipeline stage after a `Fetch` when no `Run` effect was emitted.
+/// Ignores known data-only invocations (`bash scripts/foo.sh`, `python3 parse.py`, `perl -ne '...'`,
+/// `sh -c 'jq .'`), firing only when a shell/eval/xargs command appears without a provable link.
+fn stage_looks_like_unlinked_exec_sink(stage_low: &str) -> bool {
+    let trimmed = stage_low.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '/' && c != '.')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+    let first_base = words[0].rsplit('/').next().unwrap_or(words[0]);
+    // If the stage IS a direct known interpreter call that our lowerer already proved uses stdin as
+    // DATA (`bash scripts/sum.sh`, `python3 parse.py`, `node format.js`, `perl -ne 'print'`), do not
+    // flag it as a missed link!
+    if matches!(
+        first_base,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "python" | "python2" | "python3" | "node" | "perl"
+            | "ruby" | "php"
+    ) {
+        // Check if it was a `-c 'jq .'` non-exec shell wrapper or a local script/filter
+        if words.len() > 1 {
+            return false;
+        }
+    }
+    words.iter().any(|w| {
+        let b = w.rsplit('/').next().unwrap_or(w);
+        matches!(b, "sh" | "bash" | "zsh" | "dash" | "ksh" | "eval" | "iex" | "xargs")
+    })
 }
 
 /// Evaluate Bash parameter substitution `${var//pat/repl}` / `${var/pat/repl}` and substring

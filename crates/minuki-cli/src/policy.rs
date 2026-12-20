@@ -3,12 +3,13 @@
 //! Hard invariants:
 //! - `Clean` is ALWAYS `NoAction` regardless of actor profile (reputation never acts alone).
 //! - Maintainers (`OWNER` / `MEMBER` / `COLLABORATOR`) are NEVER auto-moderated or blocked.
-//! - `Established` accounts NEVER get auto-deleted/auto-blocked without human review, while
-//!   `Alarm` and `Suspicious` still report prominently in the Job Summary.
-//! - `Uncertain` ("Couldn't tell") NEVER deletes or blocks, and only minimizes for `BotLike`.
+//! - `Established` accounts NEVER get auto-deleted or auto-blocked without human review;
+//!   an `Alarm` comment is hidden (`MinimizeSpam`) while `Suspicious` reports in the Job Summary.
+//! - `Uncertain` ("Couldn't tell") NEVER deletes or blocks, only minimizes for `BotLike`, and
+//!   safety-net `PossibleMissedLink` is strictly report-only for every account (including `BotLike`).
 //! - `ArchivePasswordLure` (`Suspicious`, `R4`) is report-only (never auto-moderates or blocks).
 
-use libminuki::{Report, RuleId, Severity, Verdict};
+use libminuki::{Report, RuleId, Severity, Uncertainty, Verdict};
 
 use crate::github::{
     BlockAction, ContentAction, CriticalAction, EventKind, GithubCheckOptions, ModerationPlan,
@@ -113,11 +114,22 @@ pub fn decide_moderation_plan(
         // Verdict::Alarm (obfuscated/hidden/ClickFix attack or secret exfil)
         // --------------------------------------------------------------------
         (Verdict::Alarm, ActorProfile::Established) => {
+            // MR-07: Good history never leaves an Alarm comment visible — minimize (hide)
+            // comments for review, while NEVER auto-deleting or auto-blocking Established accounts.
+            let content = match event.event_kind {
+                EventKind::IssueComment
+                | EventKind::PullRequestReview
+                | EventKind::PullRequestReviewComment
+                | EventKind::DiscussionComment => ContentAction::MinimizeSpam,
+                EventKind::Issue | EventKind::PullRequest | EventKind::Discussion => {
+                    ContentAction::None
+                }
+            };
             behavioral_notes.push(
-                "Established account flagged with Alarm — reporting for maintainer review without auto-deletion or blocking."
+                "Established account flagged with Alarm — hiding comment for maintainer review without auto-deletion or blocking."
                     .to_string(),
             );
-            (ContentAction::None, BlockAction::None)
+            (content, BlockAction::None)
         }
         (Verdict::Alarm, ActorProfile::BotLike) => {
             let content = alarm_content_action(event.event_kind, opts.critical_action);
@@ -172,6 +184,19 @@ pub fn decide_moderation_plan(
         // --------------------------------------------------------------------
         // Verdict::Uncertain ("Couldn't tell" — parse/eval limit or unreadable blob)
         // --------------------------------------------------------------------
+        (Verdict::Uncertain, _)
+            if !report.uncertainties.is_empty()
+                && report
+                    .uncertainties
+                    .iter()
+                    .all(|u| matches!(u, Uncertainty::PossibleMissedLink)) =>
+        {
+            behavioral_notes.push(
+                "Safety-net possible missed link — report-only for all accounts (never auto-moderates)."
+                    .to_string(),
+            );
+            (ContentAction::None, BlockAction::None)
+        }
         (Verdict::Uncertain, ActorProfile::BotLike) => {
             let content = match event.event_kind {
                 EventKind::IssueComment

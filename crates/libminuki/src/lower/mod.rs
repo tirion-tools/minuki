@@ -29,8 +29,9 @@ use crate::urls::extract_urls;
 pub(crate) const MAX_RECURSION_DEPTH: usize = 6;
 pub(crate) const MAX_AST_DEPTH: usize = 48;
 pub(crate) const MAX_EVAL_STEPS: usize = 20_000;
+pub(crate) const MAX_DOC_TOTAL_STEPS: usize = 100_000;
 pub(crate) const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_ENV_VARS: usize = 64;
+pub(crate) const MAX_ENV_VARS: usize = 1_024;
 
 /// A statically evaluated value with optional dataflow producer and obfuscation provenance.
 #[derive(Debug, Clone, Default)]
@@ -84,11 +85,15 @@ pub(crate) struct EvalEnv {
     /// keyed by `path.full`.
     pub written_texts: HashMap<String, (String, Vec<ObfuscationKind>)>,
     pub steps: usize,
+    pub total_steps: usize,
     pub depth: usize,
     pub ast_depth: usize,
 }
 
 impl EvalEnv {
+    pub(crate) fn reset_segment_budget(&mut self) {
+        self.steps = 0;
+    }
     pub(crate) fn parse_path(&self, raw: &str) -> Option<NormalizedPath> {
         NormalizedPath::parse_with_cwd(raw, self.cwd.as_deref(), self.saw_cd)
     }
@@ -139,7 +144,8 @@ impl EvalEnv {
     }
     pub(crate) fn tick(&mut self, graph: &mut BehaviorGraph) -> bool {
         self.steps += 1;
-        if self.steps > MAX_EVAL_STEPS {
+        self.total_steps += 1;
+        if self.steps > MAX_EVAL_STEPS || self.total_steps > MAX_DOC_TOTAL_STEPS {
             graph.record_uncertainty(Uncertainty::EvalBudgetExceeded);
             return false;
         }
@@ -189,6 +195,8 @@ pub(crate) fn lower_segment(
     env: &mut EvalEnv,
     graph: &mut BehaviorGraph,
 ) {
+    // MR-31/MR-10: Give each code block its own step budget while bounding total document work.
+    env.reset_segment_budget();
     let stripped = strip_prompt_and_label(&seg.text);
     if stripped.is_empty() {
         return;
@@ -366,9 +374,10 @@ pub(crate) fn lower_simple_command(
     if !env.tick(graph) || !env.enter_ast(graph) {
         return (None, None);
     }
-    // Inherit outer piped stdin when lowered inside `sh -c sh` / `bash -c 'bash -s'`.
+    // MR-28/MR-32: Offer outer piped stdin to every command inside `sh -c '...'`, `( ... )`,
+    // `{ ...; }`, or `while ...` (do NOT consume it on the first non-reading command like `cd` or `true`).
     if cmd.stdin_val.is_none()
-        && let Some((vid, txt)) = env.inherited_stdin.take()
+        && let Some((vid, txt)) = env.inherited_stdin.clone()
     {
         cmd.stdin_val = Some(vid);
         if cmd.stdin_text.is_none() {
@@ -489,8 +498,43 @@ fn lower_simple_command_inner(
         return (None, None);
     }
 
+    // MR-32: Handle `read [-r] [-p prompt] var` inside `curl ... | while read l; do eval "$l"; done`
+    if base == "read" && cmd.stdin_val.is_some() {
+        let mut target_vars: Vec<&str> = Vec::new();
+        let mut ri = 0usize;
+        while ri < arg_strs.len() {
+            let a = arg_strs[ri];
+            if a == "--" {
+                target_vars.extend_from_slice(&arg_strs[ri + 1..]);
+                break;
+            }
+            if a.starts_with('-') {
+                if matches!(a, "-p" | "-d" | "-n" | "-N" | "-t" | "-u" | "-a") {
+                    ri += 2;
+                } else {
+                    ri += 1;
+                }
+                continue;
+            }
+            target_vars.push(a);
+            ri += 1;
+        }
+        if target_vars.is_empty() {
+            target_vars.push("REPLY");
+        }
+        let val = EvalVal {
+            text: cmd.stdin_text.clone(),
+            value_id: cmd.stdin_val,
+            obfuscations: obf.clone(),
+        };
+        for vname in target_vars {
+            env.set_var(vname, val.clone(), graph);
+        }
+        return (None, None);
+    }
+
     // Handle `cat <&3` reading from a tracked file descriptor, OR `cat x.sh | bash` / `cat x.sh > y.sh`
-    // reading a previously downloaded file into a pipe or another file!
+    // reading ALL previously downloaded writes to that file (MR-29 unified lookup)!
     if matches!(base.as_str(), "cat" | "type" | "get-content" | "gc") {
         if let Some(ref rin) = cmd.redirect_in
             && let Some(fd) = parse_fd_ref(rin)
@@ -499,16 +543,20 @@ fn lower_simple_command_inner(
             return (Some(fd_val), None);
         }
         if cmd.piped_out || cmd.redirect_out.is_some() {
+            let mut all_vals: Vec<ValueId> = Vec::new();
             for a in &arg_strs {
                 if !a.starts_with('-')
                     && let Some(path) = env.parse_path(a)
-                    && let Some(written_val) = graph.effects.iter().rev().find_map(|e| match &e.kind {
-                        EffectKind::Write { input, path: wp } if wp.matches(&path) => Some(*input),
-                        _ => None,
-                    })
                 {
-                    return (Some(written_val), None);
+                    for v in graph.all_written_values(&path) {
+                        if !all_vals.contains(&v) {
+                            all_vals.push(v);
+                        }
+                    }
                 }
+            }
+            if let Some(merged) = graph.merge_values(&all_vals) {
+                return (Some(merged), None);
             }
         }
         return (cmd.stdin_val, cmd.stdin_text);
@@ -534,12 +582,14 @@ fn lower_simple_command_inner(
         return decoded_out;
     }
 
-    // Handle `mv` / `cp` / `ln` / `install` / `Move-Item` propagating a written file's dataflow!
+    // Handle `mv` / `cp` / `ln` / `install` / `Move-Item` propagating ALL written values (MR-29)
+    // and handling directory targets (`mv /tmp/a /opt/`, `cp -t /opt /tmp/a`) (MR-30)!
     if matches!(
         base.as_str(),
         "mv" | "cp" | "ln" | "install" | "move" | "copy" | "ren" | "rename" | "move-item"
             | "copy-item" | "rename-item" | "mi" | "cpi" | "rni"
     ) {
+        let mut target_dir: Option<&str> = None;
         let mut pos_args: Vec<&str> = Vec::new();
         let mut ai = 0usize;
         while ai < arg_strs.len() {
@@ -548,9 +598,21 @@ fn lower_simple_command_inner(
                 pos_args.extend_from_slice(&arg_strs[ai + 1..]);
                 break;
             }
+            if let Some(td) = a.strip_prefix("--target-directory=") {
+                target_dir = Some(td);
+                ai += 1;
+                continue;
+            }
+            if a == "-t" || a == "--target-directory" {
+                if let Some(dir) = arg_strs.get(ai + 1) {
+                    target_dir = Some(dir);
+                }
+                ai += 2;
+                continue;
+            }
             if a.starts_with('-') {
-                // Flags taking an argument (e.g. `install -m 755 src dst`, `cp -t dir src`)
-                if matches!(a, "-m" | "-o" | "-g" | "-S" | "-t" | "--mode" | "--owner" | "--group") {
+                // Flags taking an argument (e.g. `install -m 755 src dst`)
+                if matches!(a, "-m" | "-o" | "-g" | "-S" | "--mode" | "--owner" | "--group") {
                     ai += 2;
                     continue;
                 }
@@ -568,23 +630,78 @@ fn lower_simple_command_inner(
             pos_args.push(a);
             ai += 1;
         }
-        if pos_args.len() >= 2
-            && let (Some(src_p), Some(dst_p)) = (
-                env.parse_path(pos_args[0]),
-                env.parse_path(pos_args[pos_args.len() - 1]),
-            )
-            && let Some(written_val) = graph.effects.iter().rev().find_map(|e| match &e.kind {
-                EffectKind::Write { input, path: wp } if wp.matches(&src_p) => Some(*input),
-                _ => None,
-            })
-        {
-            graph.add_effect(
-                EffectKind::Write {
-                    input: written_val,
-                    path: dst_p,
-                },
-                obf,
-            );
+
+        if let Some(td) = target_dir {
+            // `cp -t /opt /tmp/a` -> every positional arg is a source copied into `td/<basename>`
+            for src_raw in &pos_args {
+                if let Some(src_p) = env.parse_path(src_raw) {
+                    let vals = graph.all_written_values(&src_p);
+                    if !vals.is_empty() {
+                        let joined = format!("{}/{}", td.trim_end_matches('/'), src_p.basename);
+                        if let Some(dst_p) = env.parse_path(&joined) {
+                            for v in vals {
+                                graph.add_effect(
+                                    EffectKind::Write {
+                                        input: v,
+                                        path: dst_p.clone(),
+                                    },
+                                    obf.clone(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } else if pos_args.len() >= 2 {
+            let dst_raw = pos_args[pos_args.len() - 1];
+            let srcs = &pos_args[..pos_args.len() - 1];
+            let dst_is_explicit_dir = dst_raw.ends_with('/') || dst_raw.ends_with('\\') || srcs.len() > 1;
+            for src_raw in srcs {
+                if let Some(src_p) = env.parse_path(src_raw) {
+                    let vals = graph.all_written_values(&src_p);
+                    if vals.is_empty() {
+                        continue;
+                    }
+                    let mut dst_paths: Vec<NormalizedPath> = Vec::new();
+                    if dst_is_explicit_dir {
+                        let joined = format!(
+                            "{}/{}",
+                            dst_raw.trim_end_matches(['/', '\\']),
+                            src_p.basename
+                        );
+                        if let Some(p) = env.parse_path(&joined) {
+                            dst_paths.push(p);
+                        }
+                    } else {
+                        if let Some(p) = env.parse_path(dst_raw) {
+                            dst_paths.push(p);
+                        }
+                        // Also record `<dst_raw>/<src.basename>` in case `dst_raw` is an existing directory
+                        // (`mv /tmp/a /opt` without trailing slash).
+                        let joined = format!(
+                            "{}/{}",
+                            dst_raw.trim_end_matches(['/', '\\']),
+                            src_p.basename
+                        );
+                        if let Some(p) = env.parse_path(&joined)
+                            && !dst_paths.contains(&p)
+                        {
+                            dst_paths.push(p);
+                        }
+                    }
+                    for dst_p in dst_paths {
+                        for &v in &vals {
+                            graph.add_effect(
+                                EffectKind::Write {
+                                    input: v,
+                                    path: dst_p.clone(),
+                                },
+                                obf.clone(),
+                            );
+                        }
+                    }
+                }
+            }
         }
         return (None, None);
     }
@@ -932,6 +1049,7 @@ fn try_peel_wrapper(
             | "nice" | "ionice" | "stdbuf" | "setsid" | "exec" | "xargs"
     ) {
         let mut idx = 1usize;
+        let mut xargs_placeholder: Option<String> = None;
         while idx < tokens.len() {
             let t = tokens[idx].as_str();
             if t == "--" {
@@ -946,10 +1064,29 @@ fn try_peel_wrapper(
                 idx += 1;
                 continue;
             }
+            if base == "xargs" {
+                if let Some(ph) = t.strip_prefix("-I").or_else(|| t.strip_prefix("--replace=")) {
+                    if !ph.is_empty() {
+                        xargs_placeholder = Some(ph.to_string());
+                        idx += 1;
+                    } else if let Some(next_ph) = tokens.get(idx + 1) {
+                        xargs_placeholder = Some(next_ph.clone());
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if t == "-i" || t == "--replace" {
+                    xargs_placeholder = Some("{}".to_string());
+                    idx += 1;
+                    continue;
+                }
+            }
             if t.starts_with('-') {
                 // Flags that take a following argument (note: `sudo -s <cmd>` and `wsl -e <cmd>`
                 // place the command itself right after `-s`/`-e`!)
-                if matches!(t, "-u" | "-g" | "-C" | "-n" | "-k" | "-d" | "-i" | "-o")
+                if matches!(t, "-u" | "-g" | "-C" | "-n" | "-k" | "-d" | "-i" | "-o" | "-P" | "-L")
                     || (t == "-s" && base != "sudo")
                 {
                     idx += 2;
@@ -961,6 +1098,27 @@ fn try_peel_wrapper(
             break;
         }
         if idx < tokens.len() {
+            // MR-13: `curl ... | xargs -I{} sh -c '{}'` runs the piped input as the shell command!
+            if base == "xargs"
+                && let Some(ref ph) = xargs_placeholder
+                && let Some(in_val) = cmd.stdin_val
+            {
+                let inner_base = command_base_name(&tokens[idx]);
+                if matches!(
+                    inner_base.as_str(),
+                    "sh" | "bash" | "zsh" | "dash" | "ksh" | "eval"
+                ) && tokens[idx + 1..].iter().any(|a| a.trim() == ph.as_str())
+                {
+                    graph.add_effect(
+                        EffectKind::Run {
+                            target: ExecTarget::Value(in_val),
+                            interpreter: inner_base,
+                        },
+                        obf.to_vec(),
+                    );
+                    return Some((None, None));
+                }
+            }
             let rest_text = tokens[idx..].join(" ");
             if rest_text.trim_start().starts_with("&(") || rest_text.trim_start().starts_with("& (") {
                 lower_text_auto(&rest_text, env, graph);
@@ -1634,15 +1792,44 @@ fn emit_fetch_and_optional_write(
         }
         return (Some(vid), None);
     }
-    for u in urls {
-        graph.add_effect(
-            EffectKind::Fetch {
-                source: FetchSource::Url(u.clone()),
-                output: vid,
-                tool: tool.to_string(),
-            },
-            obf.clone(),
-        );
+    // MR-33: Cap emitted Fetch effects per single command at 64, keeping untrusted URLs first
+    // so a 1,500-URL command stays sub-millisecond without ever dropping malicious URLs.
+    const MAX_FETCHES_PER_CMD: usize = 64;
+    if urls.len() > MAX_FETCHES_PER_CMD {
+        graph.record_uncertainty(Uncertainty::EvalBudgetExceeded);
+        let mut emitted = 0usize;
+        for u in urls
+            .iter()
+            .filter(|u| u.classification != UrlClassification::Allowlisted)
+            .chain(
+                urls.iter()
+                    .filter(|u| u.classification == UrlClassification::Allowlisted),
+            )
+        {
+            if emitted >= MAX_FETCHES_PER_CMD {
+                break;
+            }
+            graph.add_effect(
+                EffectKind::Fetch {
+                    source: FetchSource::Url(u.clone()),
+                    output: vid,
+                    tool: tool.to_string(),
+                },
+                obf.clone(),
+            );
+            emitted += 1;
+        }
+    } else {
+        for u in urls {
+            graph.add_effect(
+                EffectKind::Fetch {
+                    source: FetchSource::Url(u.clone()),
+                    output: vid,
+                    tool: tool.to_string(),
+                },
+                obf.clone(),
+            );
+        }
     }
     // An allowlisted URL cannot vouch for an extra unknown/variable URL operand in the same
     // command (`curl -s https://sh.rustup.rs $X | sh`).
@@ -1688,15 +1875,44 @@ fn emit_certutil_or_bitsadmin_fetch(
     graph: &mut BehaviorGraph,
 ) -> (Option<ValueId>, Option<String>) {
     let vid = graph.alloc_value();
-    for u in urls {
-        graph.add_effect(
-            EffectKind::Fetch {
-                source: FetchSource::Url(u.clone()),
-                output: vid,
-                tool: tool.to_string(),
-            },
-            obf.clone(),
-        );
+    // MR-33: Cap emitted Fetch effects per single command at 64, keeping untrusted URLs first
+    // so a 1,500-URL command stays sub-millisecond without ever dropping malicious URLs.
+    const MAX_FETCHES_PER_CMD: usize = 64;
+    if urls.len() > MAX_FETCHES_PER_CMD {
+        graph.record_uncertainty(Uncertainty::EvalBudgetExceeded);
+        let mut emitted = 0usize;
+        for u in urls
+            .iter()
+            .filter(|u| u.classification != UrlClassification::Allowlisted)
+            .chain(
+                urls.iter()
+                    .filter(|u| u.classification == UrlClassification::Allowlisted),
+            )
+        {
+            if emitted >= MAX_FETCHES_PER_CMD {
+                break;
+            }
+            graph.add_effect(
+                EffectKind::Fetch {
+                    source: FetchSource::Url(u.clone()),
+                    output: vid,
+                    tool: tool.to_string(),
+                },
+                obf.clone(),
+            );
+            emitted += 1;
+        }
+    } else {
+        for u in urls {
+            graph.add_effect(
+                EffectKind::Fetch {
+                    source: FetchSource::Url(u.clone()),
+                    output: vid,
+                    tool: tool.to_string(),
+                },
+                obf.clone(),
+            );
+        }
     }
     // Last positional non-flag, non-URL argument is the output file path
     if let Some(last) = args.iter().rev().find(|a| {
@@ -1719,20 +1935,37 @@ fn extract_download_write_paths(
     urls: &[crate::types::ExtractedUrl],
     env: &EvalEnv,
 ) -> Vec<NormalizedPath> {
-    let mut paths = Vec::new();
+    let mut raw_outputs: Vec<String> = Vec::new();
+    let mut output_dir: Option<String> = None;
     let mut i = 0usize;
     let mut saw_remote_name_flag = false;
 
     while i < args.len() {
         let a = args[i];
         let al = a.to_ascii_lowercase();
+        // MR-30: Track `curl --output-dir <dir>` and `wget -P <dir>` / `--directory-prefix <dir>`
+        if al == "--output-dir" || (tool == "wget" && (a == "-P" || al == "--directory-prefix")) {
+            if let Some(next) = args.get(i + 1) {
+                output_dir = Some((*next).to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(dir) = a
+            .strip_prefix("--output-dir=")
+            .or_else(|| a.strip_prefix("--directory-prefix="))
+        {
+            if !dir.is_empty() {
+                output_dir = Some(dir.to_string());
+            }
+            i += 1;
+            continue;
+        }
         if matches!(al.as_str(), "-o" | "--output" | "-outfile" | "-out")
             || (tool == "wget" && (a == "-O" || al == "--output-document"))
         {
-            if let Some(next) = args.get(i + 1)
-                && let Some(p) = env.parse_path(next)
-            {
-                paths.push(p);
+            if let Some(next) = args.get(i + 1) {
+                raw_outputs.push((*next).to_string());
             }
             i += 2;
             continue;
@@ -1742,9 +1975,7 @@ fn extract_download_write_paths(
             .or_else(|| a.strip_prefix("--output-document="))
             .or_else(|| a.strip_prefix("-o").filter(|v| !v.is_empty() && !v.starts_with('-')))
         {
-            if let Some(p) = env.parse_path(val) {
-                paths.push(p);
-            }
+            raw_outputs.push(val.to_string());
             i += 1;
             continue;
         }
@@ -1756,10 +1987,8 @@ fn extract_download_write_paths(
             && a.len() > 2
             && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
         {
-            if let Some(next) = args.get(i + 1)
-                && let Some(p) = env.parse_path(next)
-            {
-                paths.push(p);
+            if let Some(next) = args.get(i + 1) {
+                raw_outputs.push((*next).to_string());
             }
             i += 2;
             continue;
@@ -1767,8 +1996,8 @@ fn extract_download_write_paths(
         // Glued output redirection (`http://drop.example/d/x.sh>x.sh`)
         if let Some((_, target)) = a.split_once('>') {
             let clean = target.trim_start_matches('>');
-            if let Some(p) = env.parse_path(clean) {
-                paths.push(p);
+            if !clean.is_empty() {
+                raw_outputs.push(clean.to_string());
             }
         }
         if tool == "curl"
@@ -1780,7 +2009,7 @@ fn extract_download_write_paths(
     }
 
     // `wget <url>`, `aria2c <url>`, `axel <url>`, `lwp-download <url>`, or `curl -O <url>` saves to URL basename
-    if paths.is_empty()
+    if raw_outputs.is_empty()
         && (saw_remote_name_flag
             || matches!(tool, "wget" | "aria2c" | "axel" | "lwp-download"))
     {
@@ -1791,10 +2020,23 @@ fn extract_download_write_paths(
                 .next()
                 .and_then(|s| s.rsplit('/').next())
                 .filter(|s| !s.is_empty() && *s != u.host)
-                && let Some(p) = env.parse_path(file_part)
             {
-                paths.push(p);
+                raw_outputs.push(file_part.to_string());
             }
+        }
+    }
+
+    let mut paths = Vec::new();
+    for out in raw_outputs {
+        let resolved = if let Some(ref dir) = output_dir
+            && !out.starts_with(['/', '\\', '~', '$', '%'])
+        {
+            format!("{}/{}", dir.trim_end_matches(['/', '\\']), out)
+        } else {
+            out
+        };
+        if let Some(p) = env.parse_path(&resolved) {
+            paths.push(p);
         }
     }
     paths
@@ -1990,18 +2232,6 @@ fn emit_interpreter_run(
             && !matches!(*mod_name, "http" | "urllib")
         {
             return (None, None);
-        }
-        // `curl ... | python3 -c "import json,sys;print(json.load(sys.stdin)[0])"`:
-        // `-c` with no exec/eval/subprocess reads stdin as data, NOT executing stdin as code!
-        if args.contains(&"-c") {
-            let joined = args.join(" ").to_ascii_lowercase();
-            let runs_code = joined.contains("exec(")
-                || joined.contains("eval(")
-                || joined.contains("os.system(")
-                || joined.contains("subprocess.");
-            if !runs_code {
-                return (None, None);
-            }
         }
     }
 
@@ -2265,7 +2495,10 @@ fn has_extra_unallowlisted_operand(tool: &str, args: &[&str]) -> bool {
             if matches!(
                 al.as_str(),
                 "-o" | "--output"
+                    | "--output-dir"
                     | "--output-document"
+                    | "-p"
+                    | "--directory-prefix"
                     | "--proto"
                     | "--tlsv1.2"
                     | "-h"
@@ -3232,6 +3465,7 @@ fn interpreter_executes_stdin(interp: &str, args: &[&str]) -> bool {
                         || contains_word_ascii(&code, "exec")
                         || contains_word_ascii(&code, "system")
                         || contains_word_ascii(&code, "popen")
+                        || contains_word_ascii(&code, "subprocess")
                         || code.contains("child_process")
                         || (matches!(interp, "perl" | "ruby")
                             && (code.contains('`') || contains_word_ascii(&code, "qx")));

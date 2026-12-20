@@ -220,10 +220,12 @@ pub fn assess_actor(
             }
         }
 
-        if recent_comment_count >= 3 && recent_comment_repos.len() >= 2 {
+        // MR-12: Require >= 5 distinct repos within 15 minutes (an active maintainer/contributor
+        // can easily comment across 2 repos in 15 minutes). Also skipped below when external merged PRs exist.
+        if recent_comment_count >= 5 && recent_comment_repos.len() >= 5 {
             cross_repo_burst = true;
             signals.push(format!(
-                "Cross-repo comment burst: {recent_comment_count} issue comments across {} repos within 15 minutes.",
+                "Cross-repo comment burst: {recent_comment_count} events across {} repos within 15 minutes.",
                 recent_comment_repos.len()
             ));
         }
@@ -250,7 +252,6 @@ pub fn assess_actor(
     // 3. `GET /users/{login}/repos?sort=updated&per_page=10`
     let repos_url = format!("{base}/users/{login}/repos?sort=updated&per_page=10");
     let repos_val = fetch_github_json(&agent, &repos_url, token).ok();
-    let mut non_fork_starred_repos = 0usize;
     let mut all_dummy_repos = false;
 
     if let Some(arr) = repos_val.as_ref().and_then(Value::as_array) {
@@ -260,9 +261,6 @@ pub fn assess_actor(
                 let is_fork = repo["fork"].as_bool().unwrap_or(false);
                 let stars = repo["stargazers_count"].as_u64().unwrap_or(0);
                 let size = repo["size"].as_u64().unwrap_or(0);
-                if !is_fork && stars >= 1 {
-                    non_fork_starred_repos += 1;
-                }
                 if stars == 0 && (is_fork || size <= 50) {
                     dummy_count += 1;
                 }
@@ -306,7 +304,10 @@ pub fn assess_actor(
 
     // MR-11: Use `zero_merged` (`== Some(0)`), never `unwrap_or(0)`, so a failed search request
     // does not count against the account.
-    let profile = if cross_repo_burst
+    // MR-12: Skip cross-repo burst classification for accounts with merged external PRs.
+    // MR-07: Remove the 1-star-on-own-repo shortcut to `Established`.
+    let has_external_merged_prs = merged_prs_count.is_some_and(|c| c >= 1);
+    let profile = if (cross_repo_burst && !has_external_merged_prs)
         || (rapid_reply && untrusted && zero_merged)
         || (dormant_then_spike && zero_merged && untrusted)
         || (new_account && zero_merged && followers == 0 && untrusted)
@@ -315,9 +316,7 @@ pub fn assess_actor(
     } else if is_contributor
         || merged_prs_count.is_some_and(|c| c >= 3)
         || (account_age_days.is_some_and(|d| d >= ESTABLISHED_AGE_DAYS)
-            && (merged_prs_count.is_some_and(|c| c >= 1)
-                || followers >= 10
-                || non_fork_starred_repos >= 1)
+            && (has_external_merged_prs || followers >= 10)
             && !dormant_then_spike)
     {
         ActorProfile::Established

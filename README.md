@@ -104,9 +104,10 @@ Actor checks run **only** on flagged non-maintainer comments (zero extra API cal
 
 | `libminuki` Verdict | `Maintainer` (`OWNER`/`MEMBER`/`COLLAB`) | `Established` | `LowHistory` / `Unknown` | `BotLike` |
 | --- | --- | --- | --- | --- |
-| **Alarm** *(obfuscated/hidden download-and-exec, ClickFix lure + download, credential exfil)* | Warn in summary only | Report in summary only (no auto-delete/block) | Minimize as `SPAM` (or `delete` if configured) / close+lock spam thread | Minimize/delete + close+lock + block user (if `block-user: "true"`) |
-| **Suspicious** *(unobfuscated download-and-exec, standalone tampering, or password-protected archive lure)* | Warn in summary only | Report in summary only | Minimize as `SPAM` / close+lock spam thread (never auto-blocks) | Minimize as `SPAM` / close+lock spam thread |
-| **Uncertain** *(parse/eval limit hit or truncated input)* | No action | No action | Report in summary only | Minimize as `SPAM` for review (never deletes/blocks) |
+| **Alarm** *(obfuscated/hidden download-and-exec, ClickFix lure + download, credential exfil)* | Warn in summary only | Minimize comment as `SPAM` (never auto-deletes or blocks) | Minimize as `SPAM` (or `delete` if configured) / close+lock spam thread | Minimize/delete + close+lock + block user (if `block-user: "true"`) |
+| **Suspicious** *(unobfuscated download-and-exec or standalone tampering)* | Warn in summary only | Report in summary only | Minimize as `SPAM` / close+lock spam thread (never auto-blocks) | Minimize as `SPAM` / close+lock spam thread |
+| **Archive-password lure** *(untrusted archive/file-host link + nearby archive password)* | Warn in summary only | Report in summary only | Report in summary only | Report in summary only |
+| **Uncertain** *(parse/eval limit hit or truncated input; safety-net `possible_missed_link` is always report-only)* | No action | No action | Report in summary only | Minimize as `SPAM` for review (report-only for `possible_missed_link`; never deletes/blocks) |
 | **Clean** *(including allowlisted official installers such as `rustup`, Homebrew, `uv`, Docker)* | No action | No action | No action | No action |
 
 ## What It Detects
@@ -120,10 +121,10 @@ Actor checks run **only** on flagged non-maintainer comments (zero extra API cal
 ## Security & Trust
 
 - **Static analysis only.** Never executes inspected commands and never fetches URLs found in comments.
-- **Stable Rust, single binary.** `libminuki` compiles with `#![forbid(unsafe_code)]`, zero network calls, and 100% stable Rust (`~380 µs` release p99 across the 151-case corpus).
+- **Stable Rust, single binary.** `libminuki` compiles with `#![forbid(unsafe_code)]`, zero network calls, and 100% stable Rust (`~410 µs` release p99 across the 151-case corpus).
 - **Verified release binaries.** The Action downloads `minuki-linux-x86_64`, verifies its SHA-256 checksum before running, and every release publishes SLSA build provenance attestations.
 - **Zero telemetry.** No analytics, phone-home calls, or stored user profiles.
-- **Tested against real GitHub traffic.** Pre-release validation runs across `32,833` real public GitHub comments from two independent GH Archive slices (`0` unexplained false positives), `7,909` metamorphic variation checks (`0` failures), a synthetic obfuscation + WAF matrix, `.example`-sanitized MIT Atomic Red Team templates, `proptest` invariants, and 2,000+ mutated fuzz inputs.
+- **Tested against real GitHub traffic.** Pre-release validation runs across `32,833` real public GitHub comments from two independent GH Archive slices (`2025-01-15-15` and `2025-02-15-15`: `14` High/Critical flags — `11` unverified `raw.githubusercontent.com`/`github.com`/`dl.pipecdn.app` `curl|sh`/`irm|iex` scripts including `1` hidden-window WSL snippet, `2` OS security-weakening commands `xattr`/`DisableRealtimeMonitoring`, and `1` SSH key read), `8,200` metamorphic variation checks (`0` failures), a synthetic obfuscation + WAF matrix (`25/25`), `.example`-sanitized MIT Atomic Red Team templates (`6/6`), `proptest` invariants, and 2,000+ mutated fuzz inputs.
 - **Honest limits.** Stops copy-paste download-and-execute lures, ClickFix bots, and archive-password lures; it does not replace OS sandboxing, antivirus, or patching.
 
 ## Local CLI Usage
