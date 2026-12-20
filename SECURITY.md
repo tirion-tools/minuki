@@ -11,10 +11,10 @@ Please send synthetic or defanged examples (using RFC 2606 `.example` domains) r
 
 ## Supported Versions
 
-Security and detection fixes are released on the latest `0.5.x` tag. Older tags are not backported.
+Security and detection fixes are released on the latest `0.1.x` tag. Older tags are not backported.
 
 ## Verification
 
 - Release binaries ship with `.sha256` checksums and GitHub SLSA build provenance attestations (`gh attestation verify <binary> -R tirion-tools/minuki`).
-- `libminuki` compiles with `#![forbid(unsafe_code)]`, zero C/FFI dependencies, and zero runtime network calls.
+- `libminuki` compiles with `#![forbid(unsafe_code)]` in all Rust code, strictly bounded `tree-sitter` parsing, and zero runtime network calls.
 - Public detection and hardening entries are tracked at [tirion.tools/minuki/advisories](https://tirion.tools/minuki/advisories).

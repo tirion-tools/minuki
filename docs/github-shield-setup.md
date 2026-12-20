@@ -18,7 +18,7 @@ The workflow listens to:
 - `discussion` (`created`, `edited`)
 - `discussion_comment` (`created`, `edited`)
 
-The workflow never checks out repository or pull-request code; it only inspects the GitHub webhook event JSON. On release tags, the Action downloads `minuki-action-linux-x86_64`, verifies its SHA-256 checksum, and runs in under a second.
+The workflow never checks out repository or pull-request code; it only inspects the GitHub webhook event JSON. On release tags, the Action downloads `minuki-linux-x86_64`, verifies its SHA-256 checksum, and runs in under a second.
 
 ## 2. Optional: Enable Automatic User Blocking (`MINUKI_BLOCK_TOKEN`)
 

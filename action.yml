@@ -1,6 +1,6 @@
 name: "Minuki Repo Shield"
 author: "Tirion"
-description: "Detect and hide obfuscated ClickFix and copy-paste malware bot replies on GitHub issues, PRs, and discussions."
+description: "Detect and hide obfuscated ClickFix, password-protected archive lures, and copy-paste malware bot replies on GitHub issues, PRs, and discussions."
 
 branding:
   icon: "eye"
@@ -8,7 +8,7 @@ branding:
 
 inputs:
   github-token:
-    description: "GitHub token used to delete/minimize comments and close/lock spam issues or discussions (defaults to GITHUB_TOKEN)"
+    description: "GitHub token used to delete/minimize comments, close/lock spam issues or discussions, and check actor substance on flagged comments (defaults to GITHUB_TOKEN)"
     required: false
     default: ${{ github.token }}
   block-token:
@@ -16,21 +16,21 @@ inputs:
     required: false
     default: ""
   critical-action:
-    description: "Moderation action for Critical comments from non-maintainers: 'minimize' (safe default) or 'delete'"
+    description: "Moderation action for Alarm comments from non-maintainers: 'minimize' (safe default) or 'delete'"
     required: false
     default: "minimize"
   block-user:
-    description: "Automatically block untrusted authors who post Critical malware payloads (opt-in)"
+    description: "Automatically block BotLike / untrusted authors who post Alarm malware payloads (opt-in)"
     required: false
     default: "false"
+  reputation:
+    description: "Run GitHub REST actor-substance reputation checks on flagged non-maintainer events (never runs on Clean comments)"
+    required: false
+    default: "true"
   dry-run:
     description: "Evaluate and report planned actions without calling GitHub moderation APIs"
     required: false
     default: "false"
-  deep-deobfuscate:
-    description: "Run optional Airbus CERT minusone AST deobfuscation pass (PowerShell + JavaScript) on suspicious snippets"
-    required: false
-    default: "true"
   release-repo:
     description: "Repository hosting prebuilt minuki release binaries"
     required: false
@@ -38,12 +38,18 @@ inputs:
   version:
     description: "Release tag to download (defaults to this action's pinned release tag); falls back to building from action source"
     required: false
-    default: "v0.5.5"
+    default: "v0.1.0"
 
 outputs:
   severity:
     description: "Effective severity (info, low, medium, high, critical)"
     value: ${{ steps.guard.outputs.severity }}
+  verdict:
+    description: "Behavior engine verdict (clean, uncertain, suspicious, alarm)"
+    value: ${{ steps.guard.outputs.verdict }}
+  actor_profile:
+    description: "Observed GitHub actor profile (maintainer, established, low_history, bot_like, unknown)"
+    value: ${{ steps.guard.outputs.actor_profile }}
   content_action:
     description: "Result of comment/issue/discussion moderation action"
     value: ${{ steps.guard.outputs.content_action }}
@@ -62,7 +68,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/minuki-bin
-        key: minuki-action-linux-x86_64-${{ inputs.version }}-${{ hashFiles(format('{0}/Cargo.lock', github.action_path)) }}
+        key: minuki-linux-x86_64-${{ inputs.version }}-${{ hashFiles(format('{0}/Cargo.lock', github.action_path)) }}
 
     - name: Install or build minuki binary
       if: steps.cache-bin.outputs.cache-hit != 'true'
@@ -78,12 +84,12 @@ runs:
         BIN_PATH="${BIN_DIR}/minuki"
 
         if [ "$VERSION" = "latest" ]; then
-          echo "::warning::minuki action 'version: latest' floats across releases; pin a tag such as v0.5.5 for supply-chain reproducibility." >&2
+          echo "::warning::minuki action 'version: latest' floats across releases; pin a tag such as v0.1.0 for supply-chain reproducibility." >&2
           BASE_URL="https://github.com/${RELEASE_REPO}/releases/latest/download"
         else
           BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${VERSION}"
         fi
-        ASSET_NAME="minuki-action-linux-x86_64"
+        ASSET_NAME="minuki-linux-x86_64"
         DL_URL="${BASE_URL}/${ASSET_NAME}"
         SHA_URL="${DL_URL}.sha256"
 
@@ -101,7 +107,7 @@ runs:
           fi
         else
           rm -rf "$STAGE_DIR"
-          echo "Prebuilt binary/checksum not available at ${DL_URL}; building pure-Rust fallback from source..."
+          echo "Prebuilt binary/checksum not available at ${DL_URL}; building from source..."
           cargo build --release --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" -p minuki-cli
           cp "${GITHUB_ACTION_PATH}/target/release/minuki" "$BIN_PATH"
           chmod +x "$BIN_PATH"
@@ -115,8 +121,8 @@ runs:
         MINUKI_BLOCK_TOKEN: ${{ inputs.block-token }}
         CRITICAL_ACTION: ${{ inputs.critical-action }}
         BLOCK_USER: ${{ inputs.block-user }}
+        REPUTATION: ${{ inputs.reputation }}
         DRY_RUN: ${{ inputs.dry-run }}
-        DEEP_DEOBFUSCATE: ${{ inputs.deep-deobfuscate }}
       run: |
         set -euo pipefail
         ARGS=(github-check --critical-action "$CRITICAL_ACTION")
@@ -125,10 +131,10 @@ runs:
         else
           ARGS+=(--no-block)
         fi
+        if [ "$REPUTATION" != "true" ]; then
+          ARGS+=(--no-reputation)
+        fi
         if [ "$DRY_RUN" = "true" ]; then
           ARGS+=(--dry-run)
-        fi
-        if [ "$DEEP_DEOBFUSCATE" != "true" ]; then
-          ARGS+=(--no-deep)
         fi
         "${RUNNER_TEMP}/minuki-bin/minuki" "${ARGS[@]}"

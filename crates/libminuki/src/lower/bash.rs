@@ -945,10 +945,42 @@ fn normalize_bash_brace_and_ifs(input: &str, obf: &mut Vec<ObfuscationKind>) -> 
         && !input.contains("${IFS}")
         && !input.contains('{')
         && !input.contains('\\')
+        && !input.contains("$@")
+        && !input.contains("$*")
     {
         return input.to_string();
     }
     let mut text = input.to_string();
+
+    // 0. Mid-word POSIX special-var command splits (`c$@u$*r$9l` -> `curl`) when wedged
+    // directly between ASCII letters (since tree-sitter-bash splits `$*` out of concatenations).
+    if text.contains("$@") || text.contains("$*") {
+        let mut out = String::with_capacity(text.len());
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+        let mut stripped = false;
+        while i < n {
+            if bytes[i] == b'$'
+                && i > 0
+                && i + 2 < n
+                && bytes[i - 1].is_ascii_alphabetic()
+                && matches!(bytes[i + 1], b'@' | b'*' | b'1'..=b'9')
+                && bytes[i + 2].is_ascii_alphabetic()
+            {
+                stripped = true;
+                i += 2;
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        if stripped {
+            obf.push(ObfuscationKind::QuoteOrBackslashSplit);
+            text = out;
+        }
+    }
 
     // 0a. Mid-word backslash-newline continuations (`cu\\\nrl` -> `curl`, `s\\\nh` -> `sh`)
     if text.contains("\\\n") || text.contains("\\\r\n") {

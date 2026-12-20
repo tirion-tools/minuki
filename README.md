@@ -6,7 +6,7 @@
 
 *見抜き — seeing right through a disguise.*
 
-Minuki is an open-source Rust static command deobfuscator, CLI, and GitHub Action that catches obfuscated download-and-execute lures ("ClickFix", fake GitHub issue fixes, and malicious copy-paste one-liners) on issues, pull requests, reviews, and discussions.
+Minuki is an open-source Rust static command behavior engine, CLI, and GitHub Action that catches obfuscated download-and-execute lures ("ClickFix", fake GitHub issue fixes, password-protected archive lures, and malicious copy-paste one-liners) on issues, pull requests, reviews, and discussions.
 
 ## Why
 
@@ -18,7 +18,7 @@ Automated bots watch public repositories and reply to fresh issues with tailored
 iex (irm ("s{0}log.{1}" -f "ys","example"))
 ```
 
-Minuki unfolds these commands statically without executing them or fetching remote URLs, hides or removes malicious replies from untrusted accounts, and writes defanged indicators and a ready-to-file Trust & Safety summary to the job summary.
+Minuki parses and evaluates these commands statically using `tree-sitter` syntax trees and an effect/dataflow graph without executing them or fetching remote URLs, checks account substance on flagged non-maintainer events, hides or removes malicious replies, and writes defanged indicators and a ready-to-file Trust & Safety summary to the job summary.
 
 ## Quick Start
 
@@ -65,7 +65,7 @@ jobs:
       (github.event_name == 'issues' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     steps:
       - name: Inspect and neutralize ClickFix / malware replies
-        uses: tirion-tools/minuki@v0.5.5
+        uses: tirion-tools/minuki@v0.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           dry-run: "true"
@@ -79,50 +79,56 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `github-token` | `${{ github.token }}` | Token for minimizing/deleting comments and closing/locking spam issues, PRs, or discussions. |
+| `github-token` | `${{ github.token }}` | Token for minimizing/deleting comments, closing/locking spam issues/PRs/discussions, and checking actor substance on flagged events. |
 | `block-token` | `""` | Optional PAT with user/org blocking permission (`MINUKI_BLOCK_TOKEN`). Only used when `block-user: "true"`. |
-| `critical-action` | `minimize` | Action for `Critical` comments from non-maintainers: `minimize` (safe default) or `delete`. |
-| `block-user` | `"false"` | Opt-in automatic user/org blocking on `Critical` payloads from untrusted accounts. |
+| `critical-action` | `minimize` | Action for `Alarm` comments from non-maintainers: `minimize` (safe default) or `delete`. |
+| `block-user` | `"false"` | Opt-in automatic user/org blocking on `Alarm` payloads from `BotLike` / untrusted accounts. |
+| `reputation` | `"true"` | Run lightweight `GITHUB_TOKEN`-safe REST actor-substance checks on flagged non-maintainer events (never runs on `Clean` comments). |
 | `dry-run` | `"false"` | Report planned actions in the job summary without calling moderation APIs. |
-| `deep-deobfuscate` | `"true"` | Run the bounded Airbus CERT `minusone` AST pass (PowerShell + JavaScript) on suspicious snippets. |
-| `version` | `v0.5.5` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
+| `version` | `v0.1.0` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
 
 ## Outputs
 
 | Output | Description |
 | --- | --- |
 | `severity` | Effective severity (`info`, `low`, `medium`, `high`, `critical`). |
+| `verdict` | Behavior engine verdict (`clean`, `uncertain`, `suspicious`, `alarm`). |
+| `actor_profile` | Observed GitHub actor profile (`maintainer`, `established`, `low_history`, `bot_like`, `unknown`). |
 | `content_action` | Moderation action taken on the comment, issue, PR, review, or discussion. |
 | `block_action` | User/org blocking outcome (`no_action`, `skipped_disabled`, `blocked_from_org:...`, etc.). |
 | `author` | GitHub login of the inspected event author. |
 
-## Moderation Behavior
+## Moderation Policy
 
-| Verdict | Non-Maintainer (`NONE`, `FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`) | Maintainer (`OWNER`, `MEMBER`, `COLLABORATOR`) |
-| --- | --- | --- |
-| **Critical** (obfuscated download-and-execute, encoded malicious shell, ClickFix lure + download, or untrusted `High` posted `< 90 s` after parent opened) | Minimize comment/review as `SPAM` (or delete comments with `critical-action: delete`); close and lock spam issues, PRs, and discussions. Block user only with `block-user: "true"`. | Bypassed (never deleted or blocked) |
-| **High** (unobfuscated untrusted `curl \| sh` / `irm \| iex` or two-step download-then-run) | Minimize comment/review as `SPAM`; close and lock spam issues, PRs, and discussions for untrusted accounts; never auto-blocks. | Bypassed |
-| **Medium / Low / Info** (including allowlisted official installers such as `rustup`, Homebrew, `uv`, Docker) | No action | No action |
+Actor checks run **only** on flagged non-maintainer comments (zero extra API calls on clean comments), persist nothing, and degrade safely to `Unknown` on API errors. Reputation never acts alone on a `Clean` comment, and good history never clears an `Alarm`.
+
+| `libminuki` Verdict | `Maintainer` (`OWNER`/`MEMBER`/`COLLAB`) | `Established` | `LowHistory` / `Unknown` | `BotLike` |
+| --- | --- | --- | --- | --- |
+| **Alarm** *(obfuscated/hidden download-and-exec, ClickFix lure + download, credential exfil)* | Warn in summary only | Report in summary only (no auto-delete/block) | Minimize as `SPAM` (or `delete` if configured) / close+lock spam thread | Minimize/delete + close+lock + block user (if `block-user: "true"`) |
+| **Suspicious** *(unobfuscated download-and-exec, standalone tampering, or password-protected archive lure)* | Warn in summary only | Report in summary only | Minimize as `SPAM` / close+lock spam thread (never auto-blocks) | Minimize as `SPAM` / close+lock spam thread |
+| **Uncertain** *(parse/eval limit hit or truncated input)* | No action | No action | Report in summary only | Minimize as `SPAM` for review (never deletes/blocks) |
+| **Clean** *(including allowlisted official installers such as `rustup`, Homebrew, `uv`, Docker)* | No action | No action | No action | No action |
 
 ## What It Detects
 
-- **PowerShell:** `-f` format strings, backticks, `[char[]]` joins, UTF-16LE `-EncodedCommand`, `[ScriptBlock]::Create`, wildcard `gcm` lookups, unreadable/oversized Base64 literals, and (in the GitHub Action binary) bounded AST unfolding via Airbus CERT `minusone` including `GzipStream`/`DeflateStream` decompression and JavaScript `child_process` obfuscation.
-- **POSIX & macOS:** `base64 -d | sh`, `xxd -r -p | sh`, ANSI-C hex quotes, quote/backslash/newline and empty-variable (`$@`, `$*`, `${x}`, `$()`) command splitting, `$IFS` separators, Bash brace expansion, globbed binary paths (`/???/c?rl`), process substitution (`bash <(curl ...)`), here-strings (`sh<<<$(curl ...)`), reverse-shell/interpreter one-liners (`/dev/tcp`, `nc`/`openssl` pipes, PHP/Perl/Ruby eval-fetch), two-step download-then-execute chains across code blocks or plain text, `osascript`, and Gatekeeper quarantine stripping (`xattr -d com.apple.quarantine`).
-- **Windows LOLBins & FileFix:** `cmd` carets, `%COMSPEC%` slicing, `mshta`, `msiexec`, `certutil`, `bitsadmin`, `regsvr32`, `conhost --headless`, `finger.exe`, DNS-TXT cradles, public WebDAV UNC paths, and FileFix Explorer address-bar lures.
-- **Unicode & HTML evasion:** bidirectional overrides, zero-width characters, Cyrillic/Greek homoglyphs (UTS #39), fullwidth ASCII operators, HTML `<pre>` entities, and split inline tags.
+- **PowerShell (`tree-sitter-powershell`):** backticks, `-f` format strings, string concatenation, `[char[]]` / `-join` / `[string]::Join`, `.Replace(...)`, negative reverse slices, `ForEach-Object` hex/XOR decoding, UTF-16LE `-EncodedCommand`, `[Convert]::FromBase64String`, pure-Rust `GzipStream`/`DeflateStream` decompression, `[ScriptBlock]::Create`, wildcard `gcm` lookups only when invoked (`&(...)`), and `Net.WebClient` cradles.
+- **POSIX & macOS (`tree-sitter-bash`):** `base64 -d | sh`, `xxd -r -p | sh`, ANSI-C hex quotes, quote/backslash/newline and empty-variable (`$@`, `$*`, `${x}`, `$()`) command splitting, `$IFS` separators, Bash brace expansion, globbed binary paths at command position (`/???/c?rl`), process substitution (`bash <(curl ...)`), here-strings (`sh<<<$(curl ...)`), file-descriptor/socket cradles (`/dev/tcp`, `nc`/`openssl` pipes), inline interpreter eval-fetch (`python`/`node`/`php`/`perl`/`ruby`), linked two-step download-then-execute chains across code blocks (including `mv`/`cp`/`cat`/`tee`), `osascript`, and Gatekeeper quarantine stripping (`xattr -d com.apple.quarantine`).
+- **JavaScript (`tree-sitter-javascript`, default Cargo feature `js`):** variable/string concatenation, `atob`, `Buffer.from(..., 'base64')`, `String.fromCharCode`, `fetch` + `eval`, and `child_process.execSync` unfolding (consumers such as offline email scanners can disable with `--no-default-features`).
+- **Windows `cmd` / LOLBins & Social Lures:** `^` caret escaping, `%COMSPEC%` slicing, `mshta`, `msiexec`, `certutil`, `bitsadmin`, `regsvr32`, `rundll32`, `conhost --headless`, `finger.exe`, DNS-TXT cradles, public WebDAV UNC paths, FileFix Explorer address-bar lures, and password-protected archive lures (untrusted archive/file-host link + explicit archive password in the same comment).
+- **Unicode & HTML/Markdown evasion:** bidirectional overrides, ASCII-wedged zero-width characters (ignoring ordinary emoji ZWJ and Persian/Arabic ZWNJ), UTS #39 homoglyphs, fullwidth ASCII operators, CommonMark emphasis splits (`_curl_`, `**c**url`), HTML `<pre>` entities, and split inline tags.
 
 ## Security & Trust
 
 - **Static analysis only.** Never executes inspected commands and never fetches URLs found in comments.
-- **Pure-Rust core.** `libminuki` compiles with `#![forbid(unsafe_code)]`, zero C/FFI dependencies, and zero network calls (~84 µs p99 across the 151-case corpus).
-- **Verified release binaries.** The Action downloads `minuki-action-linux-x86_64`, verifies its SHA-256 checksum before running, and every release publishes SLSA build provenance attestations.
-- **Zero telemetry.** No analytics, phone-home calls, or external services beyond GitHub's own moderation APIs when moderating.
-- **Tested against real GitHub traffic.** Every release runs a pre-release validation gate across 21,362 real public GitHub comments from GH Archive (`0` false positives), a synthetic obfuscation matrix, sanitized MIT Atomic Red Team templates, and nightly `cargo-fuzz` passes up to 256 KiB.
-- **Honest limits.** Stops copy-paste download-and-execute lures and ClickFix bots; it does not replace OS sandboxing, antivirus, or patching.
+- **Stable Rust, single binary.** `libminuki` compiles with `#![forbid(unsafe_code)]`, zero network calls, and 100% stable Rust (`~380 µs` release p99 across the 151-case corpus).
+- **Verified release binaries.** The Action downloads `minuki-linux-x86_64`, verifies its SHA-256 checksum before running, and every release publishes SLSA build provenance attestations.
+- **Zero telemetry.** No analytics, phone-home calls, or stored user profiles.
+- **Tested against real GitHub traffic.** Pre-release validation runs across `32,833` real public GitHub comments from two independent GH Archive slices (`0` unexplained false positives), `7,909` metamorphic variation checks (`0` failures), a synthetic obfuscation + WAF matrix, `.example`-sanitized MIT Atomic Red Team templates, `proptest` invariants, and 2,000+ mutated fuzz inputs.
+- **Honest limits.** Stops copy-paste download-and-execute lures, ClickFix bots, and archive-password lures; it does not replace OS sandboxing, antivirus, or patching.
 
 ## Local CLI Usage
 
-Prebuilt pure-Rust Linux binaries (`minuki-linux-x86_64`, zero C/FFI) are attached to every release, or build from source with Rust 1.88+:
+Prebuilt Linux binaries (`minuki-linux-x86_64`) are attached to every release, or build from source with stable Rust 1.88+:
 
 ```bash
 cargo install --path crates/minuki-cli
@@ -134,8 +140,8 @@ minuki check --document --stdin < comment.md
 
 - [docs/github-shield-setup.md](docs/github-shield-setup.md) — detailed Action setup, `MINUKI_BLOCK_TOKEN` permissions, and personal vs. org blocking.
 - [docs/threat-watch.md](docs/threat-watch.md) — daily automated upstream threat-watch sources.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — shared `libminuki` engine and pipeline design.
-- [ROADMAP.md](ROADMAP.md) — planned desktop clipboard guard (`minuki-desktop`) and email integration.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 5-stage `libminuki` behavior engine and `minuki-cli` policy design.
+- [ROADMAP.md](ROADMAP.md) — planned desktop clipboard guard (`minuki-desktop`) and ecosystem integrations.
 - [SECURITY.md](SECURITY.md) — vulnerability reporting and verification.
 - [CHANGELOG.md](CHANGELOG.md) — release history.
 - [tirion.tools/minuki/advisories](https://tirion.tools/minuki/advisories) — public detection and hardening log.
