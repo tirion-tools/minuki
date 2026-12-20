@@ -31,6 +31,14 @@ jobs:
           cargo test --release --workspace --all-features
       - name: Run release latency benchmark (< 1 ms p99 gate) & variation suite
         run: cargo test --release -p libminuki --test bench_latency --test variations -- --nocapture
+      - name: Verify Ubuntu .deb packaging script
+        run: |
+          set -euo pipefail
+          cargo build --release -p minuki-cli --features sandbox -p minuki-guard
+          VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          ./packaging/linux/build-deb.sh "$VER" target/release/minuki target/release/minuki-guard /tmp/minuki-deb-check
+          dpkg-deb --info "/tmp/minuki-deb-check/minuki_${VER}_amd64.deb"
+          dpkg-deb --contents "/tmp/minuki-deb-check/minuki_${VER}_amd64.deb"
 
   windows:
     runs-on: windows-latest
@@ -44,6 +52,28 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --release -p libminuki -p minuki-cli -p minuki-guard
+      - name: Verify Windows Inno Setup installer compilation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release -p minuki-cli -p minuki-guard
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source } else {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          New-Item -ItemType Directory -Force -Path dist-win-check | Out-Null
+          $outDir = (Resolve-Path dist-win-check).Path
+          & $iscc "/DMyAppVersion=0.0.0-ci" "/O$outDir" "packaging\windows\minuki.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setupExe = Join-Path $outDir "minuki-0.0.0-ci-windows-x86_64-setup.exe"
+          if (-not (Test-Path $setupExe)) {
+            Write-Error "Expected Inno Setup output not found: $setupExe"
+            exit 1
+          }
 
   security-audit:
     runs-on: ubuntu-latest

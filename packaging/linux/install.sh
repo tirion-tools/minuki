@@ -29,8 +29,10 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 "$BIN_DIR/minuki" install-hooks --bin "$BIN_DIR/minuki"
+"$BIN_DIR/minuki" install-updater --mode check --bin "$BIN_DIR/minuki" || true
 
 echo ""
 echo "Minuki desktop protection installed into $BIN_DIR."
 echo "Check guard status anytime with: minuki-guard status"
+echo "Check for signed updates anytime with: minuki update --check"
 echo "Restore a quarantined clip within 60s with: minuki-guard restore"
