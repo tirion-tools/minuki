@@ -85,6 +85,7 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 | `block-user` | `"false"` | Opt-in automatic user/org blocking on `Alarm` payloads from `BotLike` / untrusted accounts. |
 | `reputation` | `"true"` | Run lightweight `GITHUB_TOKEN`-safe REST actor-substance checks on flagged non-maintainer events (never runs on `Clean` comments). |
 | `dry-run` | `"false"` | Report planned actions in the job summary without calling moderation APIs. |
+| `allow-domains` | `""` | Comma- or newline-separated HTTPS hostnames for your project's own installer scripts (e.g. `mytool.dev`). HTTP downgrades are never allowlisted. |
 | `version` | `v0.1.0` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
 
 ## Outputs
@@ -105,7 +106,7 @@ Actor checks run **only** on flagged non-maintainer comments (zero extra API cal
 | `libminuki` Verdict | `Maintainer` (`OWNER`/`MEMBER`/`COLLAB`) | `Established` | `LowHistory` / `Unknown` | `BotLike` |
 | --- | --- | --- | --- | --- |
 | **Alarm** *(obfuscated/hidden download-and-exec, ClickFix lure + download, credential exfil)* | Warn in summary only | Minimize comment as `SPAM` (never auto-deletes or blocks) | Minimize as `SPAM` (or `delete` if configured) / close+lock spam thread | Minimize/delete + close+lock + block user (if `block-user: "true"`) |
-| **Suspicious** *(unobfuscated download-and-exec or standalone tampering)* | Warn in summary only | Report in summary only | Minimize as `SPAM` / close+lock spam thread (never auto-blocks) | Minimize as `SPAM` / close+lock spam thread |
+| **Suspicious** *(unobfuscated download-and-exec or standalone tampering)* | Warn in summary only | Report in summary only | Minimize comment as `SPAM` / report-only on issues, PRs, and discussions (never auto-blocks) | Minimize comment as `SPAM` / report-only on issues, PRs, and discussions |
 | **Archive-password lure** *(untrusted archive/file-host link + nearby archive password)* | Warn in summary only | Report in summary only | Report in summary only | Report in summary only |
 | **Uncertain** *(parse/eval limit hit or truncated input; safety-net `possible_missed_link` is always report-only)* | No action | No action | Report in summary only | Minimize as `SPAM` for review (report-only for `possible_missed_link`; never deletes/blocks) |
 | **Clean** *(including allowlisted official installers such as `rustup`, Homebrew, `uv`, Docker)* | No action | No action | No action | No action |

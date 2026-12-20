@@ -31,6 +31,10 @@ inputs:
     description: "Evaluate and report planned actions without calling GitHub moderation APIs"
     required: false
     default: "false"
+  allow-domains:
+    description: "Comma- or newline-separated HTTPS installer hostnames to allowlist for this repository (e.g. mytool.dev)"
+    required: false
+    default: ""
   release-repo:
     description: "Repository hosting prebuilt minuki release binaries"
     required: false
@@ -123,6 +127,7 @@ runs:
         BLOCK_USER: ${{ inputs.block-user }}
         REPUTATION: ${{ inputs.reputation }}
         DRY_RUN: ${{ inputs.dry-run }}
+        ALLOW_DOMAINS: ${{ inputs.allow-domains }}
       run: |
         set -euo pipefail
         ARGS=(github-check --critical-action "$CRITICAL_ACTION")
@@ -136,5 +141,13 @@ runs:
         fi
         if [ "$DRY_RUN" = "true" ]; then
           ARGS+=(--dry-run)
+        fi
+        if [ -n "${ALLOW_DOMAINS}" ]; then
+          while IFS= read -r dom; do
+            dom="${dom// /}"
+            if [ -n "$dom" ]; then
+              ARGS+=(--allow-domain "$dom")
+            fi
+          done <<< "$(printf '%s\n' "$ALLOW_DOMAINS" | tr ',' '\n')"
         fi
         "${RUNNER_TEMP}/minuki-bin/minuki" "${ARGS[@]}"

@@ -166,7 +166,10 @@ impl EvalEnv {
     }
 
     pub(crate) fn set_var(&mut self, name: &str, val: EvalVal, graph: &mut BehaviorGraph) {
-        let key = name.trim_start_matches('$').to_ascii_lowercase();
+        let key = name
+            .trim_start_matches('$')
+            .trim_matches(|c| c == '{' || c == '}')
+            .to_ascii_lowercase();
         if key.is_empty() || key.len() > 64 {
             return;
         }
@@ -184,7 +187,10 @@ impl EvalEnv {
     }
 
     pub(crate) fn get_var(&self, name: &str) -> Option<&EvalVal> {
-        let key = name.trim_start_matches('$').to_ascii_lowercase();
+        let key = name
+            .trim_start_matches('$')
+            .trim_matches(|c| c == '{' || c == '}')
+            .to_ascii_lowercase();
         self.vars.get(&key)
     }
 }
@@ -1580,10 +1586,9 @@ fn peel_powershell_wrapper(
             i += 1;
             continue;
         }
-        if matches!(
-            tl.as_str(),
-            "-enc" | "-ec" | "-e" | "-encodedcommand" | "-encoded" | "/enc" | "/e"
-        ) {
+        // MR-35: PowerShell accepts any unambiguous prefix of `-EncodedCommand` (`-en`, `-enco`,
+        // `-encod`, `-encodedc`, `-encodedcomman`, plus `-ec` and `-e`).
+        if is_ps_encoded_command_flag(&tl) {
             if let Some(b64) = tokens.get(i + 1) {
                 enc_payload = Some(b64.as_str());
                 i += 2;
@@ -1757,7 +1762,7 @@ fn emit_fetch_and_optional_write(
     urls: &[crate::types::ExtractedUrl],
     redirect_out: &Option<String>,
     obf: Vec<ObfuscationKind>,
-    env: &EvalEnv,
+    env: &mut EvalEnv,
     graph: &mut BehaviorGraph,
 ) -> (Option<ValueId>, Option<String>) {
     let vid = graph.alloc_value();
@@ -1790,6 +1795,7 @@ fn emit_fetch_and_optional_write(
         for path in write_targets {
             graph.add_effect(EffectKind::Write { input: vid, path }, obf.clone());
         }
+        bind_ps_out_variable(args, vid, &obf, env, graph);
         return (Some(vid), None);
     }
     // MR-33: Cap emitted Fetch effects per single command at 64, keeping untrusted URLs first
@@ -1863,7 +1869,52 @@ fn emit_fetch_and_optional_write(
         graph.add_effect(EffectKind::Write { input: vid, path }, obf.clone());
     }
 
+    // MR-36: Bind PowerShell `-OutVariable s` / `-ov s` on download cmdlets (`irm ... -OutVariable s; iex $s`)
+    bind_ps_out_variable(args, vid, &obf, env, graph);
+
     (Some(vid), None)
+}
+
+fn is_ps_encoded_command_flag(tl: &str) -> bool {
+    let rest = tl
+        .strip_prefix('-')
+        .or_else(|| tl.strip_prefix('/'))
+        .unwrap_or("");
+    rest == "ec" || rest == "e" || (rest.len() >= 2 && "encodedcommand".starts_with(rest))
+}
+
+fn bind_ps_out_variable(
+    args: &[&str],
+    vid: ValueId,
+    obf: &[ObfuscationKind],
+    env: &mut EvalEnv,
+    graph: &mut BehaviorGraph,
+) {
+    let mut i = 0usize;
+    while i < args.len() {
+        let al = args[i].to_ascii_lowercase();
+        let rest = al.strip_prefix('-').unwrap_or("");
+        let is_ov = rest == "ov" || (rest.len() >= 4 && "outvariable".starts_with(rest));
+        if is_ov && let Some(&var_raw) = args.get(i + 1) {
+            let var_name = var_raw
+                .trim_matches(|c| matches!(c, '"' | '\'' | '+'))
+                .trim_start_matches('$');
+            if !var_name.is_empty() {
+                env.set_var(
+                    var_name,
+                    EvalVal {
+                        text: None,
+                        value_id: Some(vid),
+                        obfuscations: obf.to_vec(),
+                    },
+                    graph,
+                );
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
 }
 
 fn emit_certutil_or_bitsadmin_fetch(
@@ -2521,6 +2572,8 @@ fn has_extra_unallowlisted_operand(tool: &str, args: &[&str]) -> bool {
                     | "--retry"
                     | "-outfile"
                     | "-out"
+                    | "-outvariable"
+                    | "-ov"
             ) && !al.contains('=')
             {
                 // `--tlsv1.2` does NOT take a following argument; `curl -O` takes no filename arg,
