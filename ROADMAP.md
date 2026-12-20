@@ -7,7 +7,7 @@
   - Single stable-Rust Linux binary (`minuki-linux-x86_64`) with SHA-256 verification and SLSA build provenance attestations.
   - Drop-in GitHub Action covering `issues`, `issue_comment`, `pull_request_target`, `pull_request_review`, `pull_request_review_comment`, `discussion`, and `discussion_comment`.
   - GitHub REST actor-substance reputation (flagged non-maintainer events only, zero persistence, fail-open to `Unknown`) paired with a unified `Verdict × ActorProfile` policy table.
-- **Continuous verification:** `7,909`-case metamorphic variation suite (`0` failures), `proptest` invariants, `< 1 ms` release latency gate, nightly `cargo-fuzz`, daily upstream threat watch (`SigmaHQ`, `LOLBAS`, `LOOBins`, `GTFOBins`, `OWASP CRS 932`), and pre-release validation against GH Archive slices + sanitized MIT Atomic Red Team templates.
+- **Continuous verification:** `8,200`-case metamorphic variation suite (`0` failures), `proptest` invariants, `< 1 ms` release latency gate, nightly `cargo-fuzz`, daily upstream threat watch (`SigmaHQ`, `LOLBAS`, `LOOBins`, `GTFOBins`, `OWASP CRS 932`, `Unit 42`, `Threatray`), and pre-release validation against GH Archive slices + sanitized MIT Atomic Red Team templates.
 
 ## Planned
 

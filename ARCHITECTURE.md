@@ -44,7 +44,7 @@ One static behavior engine (`libminuki`) shared by a CLI and GitHub moderation s
 ### Stage 1 — Display (`display.rs`, `unicode.rs`)
 Renders raw comments into the exact command text a reader sees before any fast-exit check:
 - **CommonMark & HTML5:** uses `pulldown-cmark` (fenced/indented code blocks, inline code, tables, strikethrough, blockquotes, lists) and `html5gum` (`<pre>`, split inline tags, HTML entities such as `&vert;` and `&#124;` with Base64 case preserved).
-- **ASCII-scoped Unicode normalization (`unicode-security`, `unicode-normalization`):** detects bidirectional overrides, UTS #39 mixed-script homoglyphs, fullwidth ASCII operators, and invisible characters only when wedged between visible ASCII characters — ordinary emoji ZWJ sequences, Persian/Arabic ZWNJ, and CJK prose are never flagged as obfuscation.
+- **ASCII-scoped Unicode normalization (`unicode-security`, `unicode-normalization`):** detects bidirectional overrides, UTS #39 mixed-script homoglyphs (and single-letter Cyrillic/Greek Windows switches such as `/і`), fullwidth ASCII operators, Unicode modifier/compatibility CLI flags (`msiexec.exe -Q /paᶜKᵃGe`, `powershell -ᵉⁿᶜ`), and invisible characters only when wedged between visible ASCII characters — ordinary emoji ZWJ sequences, Persian/Arabic ZWNJ, math superscripts (`-xⁿ`), and CJK prose are never flagged as obfuscation.
 - **Sound post-Display fast exit:** `is_plain_prose()` runs *after* Display rendering and never triggers on truncated inputs, eliminating prefilter/parser drift.
 
 ### Stage 2 — Parse (`parse/`)
@@ -71,7 +71,7 @@ Reads only `BehaviorGraph` and structured `LureSignals` (never raw text):
 - **`Verdict::Alarm` (`Critical`):** linked untrusted fetch-to-run with obfuscation, hidden execution, security tampering, or ClickFix/FileFix framing; credential exfiltration (`ReadSecret` → `Send`); undecodable executed encoded blobs.
 - **`Verdict::Suspicious` (`High`):** unobfuscated untrusted fetch-to-run; standalone Defender/Gatekeeper tampering or credential-store read; password-protected archive lures (untrusted archive/file-host download URL + explicit password cue in the same comment).
 - **`Verdict::Uncertain` (`Medium`):** parse timeout, eval budget exceeded, input truncated, or undecodable blob without a higher finding.
-- **`Verdict::Clean` (`Info`):** allowlisted HTTPS official installers (`sh.rustup.rs`, Homebrew, `uv`, Docker, etc.) with no obfuscation or evasion flags, and ordinary commands/prose.
+- **`Verdict::Clean` (`Info`):** allowlisted HTTPS official installers (`sh.rustup.rs`, Homebrew, `uv`, Docker, etc.) plus caller-configured `extra_allowlist` / `allow-domains` entries (owned HTTPS domains or scoped repo paths like `raw.githubusercontent.com/owner/repo`, rejecting bare shared hosts, commit SHAs, PR refs, and comment attachments) with no obfuscation or evasion flags, and ordinary commands/prose.
 
 ---
 
@@ -95,14 +95,14 @@ Combines `Verdict × ActorProfile` into deterministic content and block actions:
 - `Maintainer` is never moderated or blocked.
 - `Established` accounts report to maintainers without auto-deletion or auto-blocking.
 - `Alarm` on `LowHistory`/`BotLike` minimizes or deletes comments, closes/locks spam threads, and optionally blocks (`--block-user`).
-- `Suspicious` (including password-protected archive lures) minimizes as `SPAM` for `LowHistory`/`BotLike` without auto-blocking.
-- `Uncertain` reports only for `LowHistory`/`Unknown` and minimizes for review only on `BotLike`.
+- `Suspicious` minimizes comments/reviews as `SPAM` for `LowHistory`/`BotLike` and is report-only on issues, PRs, and discussions (never auto-blocks). Password-protected archive lures are report-only for all profiles.
+- `Uncertain` reports only for `LowHistory`/`Unknown` and minimizes for review only on `BotLike` (except safety-net `possible_missed_link`, which is always report-only).
 
 ---
 
 ## 3. Verification & Release Gates
 
-- **Metamorphic variation suite (`tests/variations.rs`):** `7,909` checks across `display` (fences, HTML, emphasis, entities), `surround` (emoji/ZWJ, Persian ZWNJ, prose), `wrap` (`sudo`, `env`, `cmd /c`, `powershell -w hidden`, etc.), and `pair` (harmless commands in the same script or adjacent block) — `0` failures.
-- **Corpus, hardening, proptest & fuzz smoke:** 151-case red-team/benign corpus, 38 hardening suites, `proptest` invariants, and 2,000+ mutated fuzz inputs.
-- **Latency:** `< 1 ms` release p99 gate (`~380 µs` p99 across the full corpus).
+- **Metamorphic variation suite (`tests/variations.rs`):** `8,200` checks across `display` (fences, HTML, emphasis, entities), `surround` (emoji/ZWJ, Persian ZWNJ, prose), `wrap` (`sudo`, `env`, `cmd /c`, `powershell -w hidden`, etc.), intra-command flag variations, and `pair` (harmless commands in the same script or adjacent block) — `0` failures.
+- **Corpus, hardening, proptest & fuzz smoke:** 151-case red-team/benign corpus, 39 hardening suites, 6 review regression suites (`reboot_repro`–`reboot_repro_5`, `allow_domains`), `proptest` invariants, and 2,000+ mutated fuzz inputs.
+- **Latency:** `< 1 ms` release p99 gate (`~480 µs` p99 across the full corpus).
 - **Pre-release dataset gate (`scripts/release_validate.py`):** sweeps real public GitHub comments from GH Archive (`32,833` comments across two independent slices, `0` unexplained FPs), synthetic obfuscation + WAF + PowerShell `GzipStream` + JS `execSync` cases (`25/25`), and `.example`-sanitized MIT Atomic Red Team templates (`6/6`).
