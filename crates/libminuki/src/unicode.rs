@@ -21,14 +21,30 @@ pub(crate) fn normalize_unicode(input: &str, max_bytes: usize) -> NormalizedInpu
     let mut has_bidi = false;
     let mut has_invisible = false;
     let mut has_fullwidth = false;
+    // Invisible characters and LTR/RTL direction marks only indicate obfuscation when wedged
+    // between two visible ASCII graphic characters (e.g. `c\u{200B}url`). Emoji ZWJ sequences,
+    // Persian ZWNJ, Hebrew RLM, and leading BOMs are ordinary text.
+    let mut after_ascii = false;
+    let mut pending_hidden: Option<char> = None;
 
     for ch in bounded.chars() {
-        if is_bidi_control(ch) {
-            has_bidi = true;
+        if is_invisible_char(ch) || is_direction_mark(ch) {
+            if after_ascii && pending_hidden.is_none() {
+                pending_hidden = Some(ch);
+            }
             continue;
         }
-        if is_invisible_char(ch) {
-            has_invisible = true;
+        if let Some(hidden) = pending_hidden.take().filter(|_| ch.is_ascii_graphic()) {
+            if is_direction_mark(hidden) {
+                has_bidi = true;
+            } else {
+                has_invisible = true;
+            }
+        }
+        after_ascii = ch.is_ascii_graphic();
+
+        if is_bidi_control(ch) {
+            has_bidi = true;
             continue;
         }
         if ('\u{FF01}'..='\u{FF5E}').contains(&ch) {
@@ -91,14 +107,12 @@ pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
 }
 
 fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{061C}'
-    )
+    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Left-to-right and right-to-left marks used routinely in Hebrew and Arabic prose.
+fn is_direction_mark(ch: char) -> bool {
+    matches!(ch, '\u{200E}' | '\u{200F}' | '\u{061C}')
 }
 
 fn is_invisible_char(ch: char) -> bool {
