@@ -19,8 +19,11 @@ pub(crate) type EffectId = usize;
 /// and code blocks (`./setup.sh`, `/tmp/setup.sh`, `$env:TEMP\setup.ps1`, `~/setup.sh`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct NormalizedPath {
-    /// Lowercased basename (`setup.sh`, `a.exe`) used when relative/temp prefixes differ.
+    /// Lowercased basename (`setup.sh`, `a.exe`).
     pub basename: String,
+    /// Optional explicit directory prefix (`"/tmp"`, `"scripts"`, `"~"`, `"$temp"`).
+    /// `None` for bare relative names (`setup.sh`, `./setup.sh`).
+    pub dir: Option<String>,
     /// Lowercased full normalized path when available.
     pub full: String,
 }
@@ -39,24 +42,60 @@ impl NormalizedPath {
             return None;
         }
         let cleaned = trimmed.replace('\\', "/");
-        let full = cleaned
-            .strip_prefix("./")
-            .or_else(|| cleaned.strip_prefix("~/"))
-            .unwrap_or(&cleaned)
-            .to_ascii_lowercase();
-        let basename = full
-            .rsplit('/')
-            .next()
-            .unwrap_or(&full)
-            .to_string();
+        let without_dot = cleaned.strip_prefix("./").unwrap_or(&cleaned);
+        let full = without_dot.to_ascii_lowercase();
+        let (raw_dir, basename) = match full.rsplit_once('/') {
+            Some((d, b)) => (Some(d), b.to_string()),
+            None => (None, full.clone()),
+        };
         if basename.is_empty() || basename == "." || basename == ".." {
             return None;
         }
-        Some(Self { basename, full })
+        let dir = raw_dir.and_then(|d| {
+            let trimmed_d = d.trim_end_matches('/');
+            if trimmed_d.is_empty() && d.starts_with('/') {
+                return Some("/".to_string());
+            }
+            if trimmed_d.is_empty() || trimmed_d == "." {
+                return None;
+            }
+            // Canonicalize equivalent home / temp variable directory prefixes
+            let canonical = if matches!(trimmed_d, "~" | "$home" | "${home}") {
+                "~".to_string()
+            } else if matches!(
+                trimmed_d,
+                "$env:temp" | "$env:tmp" | "%temp%" | "%tmp%" | "$tmpdir" | "${tmpdir}"
+            ) {
+                "$temp".to_string()
+            } else {
+                trimmed_d.to_string()
+            };
+            Some(canonical)
+        });
+        let canonical_full = match &dir {
+            Some(d) if d == "/" => format!("/{basename}"),
+            Some(d) => format!("{d}/{basename}"),
+            None => basename.clone(),
+        };
+        Some(Self {
+            basename,
+            dir,
+            full: canonical_full,
+        })
     }
 
     pub(crate) fn matches(&self, other: &Self) -> bool {
-        self.full == other.full || self.basename == other.basename
+        if self.basename != other.basename {
+            return false;
+        }
+        match (&self.dir, &other.dir) {
+            (Some(a), Some(b)) => a == b,
+            // If either side is a bare filename (`x.sh`, `./x.sh`), allow matching against a
+            // write or exec that specified a folder (e.g. `-OutFile $env:TEMP\x.sh` + `bash x.sh`
+            // or `-o /usr/local/bin/x` + `x`), while conflicting explicit folders (`/tmp/build.sh`
+            // vs `scripts/build.sh`) never match!
+            _ => true,
+        }
     }
 }
 
@@ -67,6 +106,7 @@ pub(crate) enum FetchSource {
     DnsTxt { label: String },
     UncShare { host: String, raw: String },
     Finger { host: String },
+    Dynamic { raw: String },
 }
 
 impl FetchSource {
@@ -83,7 +123,7 @@ impl FetchSource {
             FetchSource::RawSocket { host, .. }
             | FetchSource::UncShare { host, .. }
             | FetchSource::Finger { host } => Some(crate::urls::defang_host(host)),
-            FetchSource::DnsTxt { .. } => None,
+            FetchSource::DnsTxt { .. } | FetchSource::Dynamic { .. } => None,
         }
     }
 }
@@ -144,17 +184,12 @@ pub(crate) struct Effect {
     pub obfuscations: Vec<ObfuscationKind>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct DataLink {
-    pub from_effect: EffectId,
-    pub to_effect: EffectId,
-}
-
 /// Complete behavioral model of one inspected command or document.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BehaviorGraph {
     pub effects: Vec<Effect>,
-    pub links: Vec<DataLink>,
+    /// Incoming dataflow edges indexed by `to_effect` (`O(1)` lookup, prevents `O(n^4)` blowups).
+    incoming: Vec<Vec<EffectId>>,
     pub extracted_urls: Vec<ExtractedUrl>,
     pub decoded_payloads: Vec<String>,
     pub obfuscations: Vec<ObfuscationKind>,
@@ -162,8 +197,8 @@ pub(crate) struct BehaviorGraph {
     pub unfolded_snippets: Vec<String>,
     /// Tracks which effect produced each `ValueId`.
     value_producers: HashMap<ValueId, EffectId>,
-    /// Tracks files written by `Write` effects (for cross-line & cross-block path linking).
-    written_files: Vec<(NormalizedPath, EffectId)>,
+    /// Latest `Write` effect(s) indexed by basename (overwrites duplicate `full` paths in place).
+    written_by_basename: HashMap<String, Vec<(NormalizedPath, EffectId)>>,
     next_value_id: ValueId,
 }
 
@@ -176,6 +211,7 @@ impl BehaviorGraph {
 
     pub(crate) fn add_effect(&mut self, kind: EffectKind, obf: Vec<ObfuscationKind>) -> EffectId {
         let id = self.effects.len();
+        let mut parents: Vec<EffectId> = Vec::new();
         for o in &obf {
             self.record_obfuscation(*o);
         }
@@ -189,42 +225,36 @@ impl BehaviorGraph {
                 if let Some(inp) = input
                     && let Some(&prod) = self.value_producers.get(inp)
                 {
-                    self.links.push(DataLink {
-                        from_effect: prod,
-                        to_effect: id,
-                    });
+                    parents.push(prod);
                 }
             }
             EffectKind::Write { input, path } => {
                 if let Some(&prod) = self.value_producers.get(input) {
-                    self.links.push(DataLink {
-                        from_effect: prod,
-                        to_effect: id,
-                    });
+                    parents.push(prod);
                 }
-                self.written_files.push((path.clone(), id));
+                let entry = self
+                    .written_by_basename
+                    .entry(path.basename.clone())
+                    .or_default();
+                if let Some(existing) = entry.iter_mut().find(|(wp, _)| wp.full == path.full) {
+                    existing.1 = id;
+                } else if entry.len() < 8 {
+                    entry.push((path.clone(), id));
+                }
             }
             EffectKind::Run { target, .. } => match target {
                 ExecTarget::Value(val) => {
                     if let Some(&prod) = self.value_producers.get(val) {
-                        self.links.push(DataLink {
-                            from_effect: prod,
-                            to_effect: id,
-                        });
+                        parents.push(prod);
                     }
                 }
                 ExecTarget::Path(path) => {
-                    let matching_writes: Vec<EffectId> = self
-                        .written_files
-                        .iter()
-                        .filter(|(wp, _)| wp.matches(path))
-                        .map(|(_, wid)| *wid)
-                        .collect();
-                    for wid in matching_writes {
-                        self.links.push(DataLink {
-                            from_effect: wid,
-                            to_effect: id,
-                        });
+                    if let Some(candidates) = self.written_by_basename.get(&path.basename) {
+                        for (wp, wid) in candidates {
+                            if wp.matches(path) && !parents.contains(wid) {
+                                parents.push(*wid);
+                            }
+                        }
                     }
                 }
                 ExecTarget::DirectRemote(src) => {
@@ -239,10 +269,7 @@ impl BehaviorGraph {
                 if let Some(inp) = input
                     && let Some(&prod) = self.value_producers.get(inp)
                 {
-                    self.links.push(DataLink {
-                        from_effect: prod,
-                        to_effect: id,
-                    });
+                    parents.push(prod);
                 }
                 if let FetchSource::Url(u) = destination {
                     self.record_url(u.clone());
@@ -254,11 +281,14 @@ impl BehaviorGraph {
             kind,
             obfuscations: obf,
         });
+        self.incoming.push(parents);
         id
     }
 
     pub(crate) fn has_written_path(&self, path: &NormalizedPath) -> bool {
-        self.written_files.iter().any(|(wp, _)| wp.matches(path))
+        self.written_by_basename
+            .get(&path.basename)
+            .is_some_and(|list| list.iter().any(|(wp, _)| wp.matches(path)))
     }
 
     pub(crate) fn record_fetch_source_url(&mut self, source: &FetchSource) {
@@ -344,10 +374,12 @@ impl BehaviorGraph {
         let mut stack = vec![target_effect];
         let mut ancestors = Vec::new();
         while let Some(curr) = stack.pop() {
-            for link in &self.links {
-                if link.to_effect == curr && visited.insert(link.from_effect) {
-                    ancestors.push(link.from_effect);
-                    stack.push(link.from_effect);
+            if let Some(parents) = self.incoming.get(curr) {
+                for &from_eff in parents {
+                    if visited.insert(from_eff) {
+                        ancestors.push(from_eff);
+                        stack.push(from_eff);
+                    }
                 }
             }
         }

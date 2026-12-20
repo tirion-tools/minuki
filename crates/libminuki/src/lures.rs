@@ -19,11 +19,11 @@ pub(crate) struct ArchivePasswordLure {
     pub password_hint: String,
 }
 
-pub(crate) fn detect_lures(rendered_text: &str, raw_text: &str) -> LureSignals {
+pub(crate) fn detect_lures(rendered_text: &str, prose_text: &str, raw_text: &str) -> LureSignals {
     LureSignals {
         clickfix_detail: detect_clickfix_or_filefix(rendered_text),
         filefix_padding: has_filefix_comment_padding(raw_text),
-        archive_password: detect_archive_password_lure(rendered_text),
+        archive_password: detect_archive_password_lure(prose_text),
     }
 }
 
@@ -209,24 +209,18 @@ mod tests {
 
     #[test]
     fn archive_password_lure_requires_both_download_link_and_password() {
-        let hit = detect_lures(
-            "Fixed build here: https://files.drop.example/patch-win64.zip\nPassword: 2026",
-            "",
-        );
+        let s1 = "Fixed build here: https://files.drop.example/patch-win64.zip\nPassword: 2026";
+        let hit = detect_lures(s1, s1, "");
         assert!(hit.archive_password.is_some());
 
         // Download link alone (legitimate release) must stay quiet
-        let benign_release = detect_lures(
-            "Download v1.2.0 from https://files.drop.example/app-v1.2.0.zip",
-            "",
-        );
+        let s2 = "Download v1.2.0 from https://files.drop.example/app-v1.2.0.zip";
+        let benign_release = detect_lures(s2, s2, "");
         assert!(benign_release.archive_password.is_none());
 
         // Password discussion without download URL must stay quiet
-        let benign_auth = detect_lures(
-            "Make sure Password: changeme is rotated in staging.",
-            "",
-        );
+        let s3 = "Make sure Password: changeme is rotated in staging.";
+        let benign_auth = detect_lures(s3, s3, "");
         assert!(benign_auth.archive_password.is_none());
     }
 }

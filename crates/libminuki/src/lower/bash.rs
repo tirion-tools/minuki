@@ -40,7 +40,12 @@ pub(crate) fn lower_bash_text(text: &str, env: &mut EvalEnv, graph: &mut Behavio
     };
 
     match parse_with_grammar(&safe_expanded, Grammar::Bash) {
-        ParsedSnippet::TreeSitter { tree, .. } => {
+        ParsedSnippet::TreeSitter {
+            tree, truncated, ..
+        } => {
+            if truncated {
+                graph.record_uncertainty(Uncertainty::InputTruncated);
+            }
             let mut visited = 0usize;
             lower_node(
                 tree.root_node(),
@@ -59,7 +64,7 @@ pub(crate) fn lower_bash_text(text: &str, env: &mut EvalEnv, graph: &mut Behavio
                 grammar: "bash".into(),
             });
         }
-        ParsedSnippet::Cmd(_) => {}
+        ParsedSnippet::Cmd { .. } => {}
     }
 }
 
@@ -118,7 +123,7 @@ fn lower_node_inner(
                     if child.kind() != "variable_name" && child.kind() != "do_group" {
                         let ev = eval_word(child, src, inherited_obf, visited, env, graph);
                         if ev.text.is_some() || ev.value_id.is_some() {
-                            env.set_var(&var_name, ev);
+                            env.set_var(&var_name, ev, graph);
                             break;
                         }
                     }
@@ -146,6 +151,7 @@ fn lower_node_inner(
 
         "program" | "compound_statement" | "subshell" | "do_group" | "if_statement"
         | "while_statement" | "function_definition" | "ERROR" => {
+            let child_piped = piped_out && node.kind() != "program";
             let mut cursor = node.walk();
             let mut last = (None, None);
             for child in node.named_children(&mut cursor) {
@@ -154,7 +160,7 @@ fn lower_node_inner(
                     src,
                     None,
                     None,
-                    false,
+                    child_piped,
                     inherited_obf,
                     visited,
                     env,
@@ -166,14 +172,16 @@ fn lower_node_inner(
 
         "list" => {
             let mut cursor = node.walk();
+            let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
             let mut last = (None, None);
-            for child in node.named_children(&mut cursor) {
+            for (idx, child) in children.iter().enumerate() {
+                let is_last = idx + 1 == children.len();
                 last = lower_node(
-                    child,
+                    *child,
                     src,
                     None,
                     None,
-                    false,
+                    piped_out && is_last,
                     inherited_obf,
                     visited,
                     env,
@@ -222,7 +230,7 @@ fn lower_node_inner(
                 } else {
                     EvalVal::literal("")
                 };
-                env.set_var(&name, val);
+                env.set_var(&name, val, graph);
             }
             (None, None)
         }
@@ -477,7 +485,7 @@ fn lower_redirected_statement(
             src,
             stdin_val,
             stdin_text,
-            piped_out,
+            piped_out || redirect_out.is_some(),
             inherited_obf,
             visited,
             env,
@@ -534,7 +542,7 @@ fn lower_command_node(
                     ) {
                         args.push(EvalVal::literal(format!("--url={}", v.text.as_deref().unwrap_or("proxy"))));
                     }
-                    env.set_var(&var_name, v);
+                    env.set_var(&var_name, v, graph);
                 }
             }
             "command_name" => {
@@ -806,9 +814,14 @@ fn eval_word_inner(
         }
         "simple_expansion" | "expansion" => {
             let raw = node_text(node, src);
-            let var_name = raw
+            let inner = raw
                 .trim_start_matches('$')
                 .trim_matches(|c| c == '{' || c == '}');
+            // Bash parameter substitution `${u//Z/}` / `${u/old/new}` and substring slice `${u:1}` / `${u:1:5}`
+            if let Some(ev) = eval_bash_param_expansion(inner, env) {
+                return ev;
+            }
+            let var_name = inner;
             // Empty positional / special WAF splits: `$@`, `$*`, `$9`, or `$9url` (in POSIX `$9`
             // expands to empty and the trailing `url` is literal text!)
             if matches!(var_name, "@" | "*") {
@@ -823,9 +836,15 @@ fn eval_word_inner(
                 return ev;
             }
             if let Some(bound) = env.get_var(var_name).cloned() {
-                let mut ev = bound;
-                ev.push_obf(ObfuscationKind::VariableFold);
-                return ev;
+                if bound.text.is_some() || bound.value_id.is_some() {
+                    let mut ev = bound;
+                    ev.push_obf(ObfuscationKind::VariableFold);
+                    return ev;
+                }
+                // Variable was bound to a dynamic / unresolvable command substitution (e.g.
+                // `u=$(echo ... | tr ...)`): keep raw `$u` so downstream `curl -s $u` sees
+                // a dynamic operand instead of an empty string!
+                return EvalVal::literal(raw);
             }
             // Unset single/short `${x}` inside a concatenation acts as an empty split
             // (except path prefixes like `$HOME/x`, `$TMPDIR/a.sh`, `$DIR/run.sh`).
@@ -1148,5 +1167,75 @@ fn find_dev_tcp_in_raw(raw: &str) -> Option<(String, String)> {
             }
         }
     }
+    None
+}
+
+/// Evaluate Bash parameter substitution `${var//pat/repl}` / `${var/pat/repl}` and substring
+/// slicing `${var:offset[:len]}` against bound variables in `env`.
+fn eval_bash_param_expansion(inner: &str, env: &EvalEnv) -> Option<EvalVal> {
+    // 1. `${var//pat/repl}` (replace all) or `${var/pat/repl}` (replace first)
+    if let Some((var, rest)) = inner.split_once("//") {
+        let bound = env.get_var(var)?;
+        let base = bound.text.as_deref()?;
+        let (pat, repl) = rest.split_once('/').unwrap_or((rest, ""));
+        if !pat.is_empty() && base.len() <= 16_384 && repl.len() <= 256 {
+            let mut ev = EvalVal::literal(base.replace(pat, repl));
+            ev.obfuscations = bound.obfuscations.clone();
+            ev.push_obf(ObfuscationKind::StringReplace);
+            return Some(ev);
+        }
+    } else if let Some((var, rest)) = inner.split_once('/')
+        && !var.is_empty()
+        && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        let bound = env.get_var(var)?;
+        let base = bound.text.as_deref()?;
+        let (pat, repl) = rest.split_once('/').unwrap_or((rest, ""));
+        if !pat.is_empty() && base.len() <= 16_384 && repl.len() <= 256 {
+            let mut ev = EvalVal::literal(base.replacen(pat, repl, 1));
+            ev.obfuscations = bound.obfuscations.clone();
+            ev.push_obf(ObfuscationKind::StringReplace);
+            return Some(ev);
+        }
+    }
+
+    // 2. `${var:offset}` or `${var:offset:len}` substring slice
+    if let Some((var, slice_spec)) = inner.split_once(':')
+        && !var.is_empty()
+        && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        let bound = env.get_var(var)?;
+        let base = bound.text.as_deref()?;
+        let chars: Vec<char> = base.chars().collect();
+        let total = chars.len() as isize;
+        let (off_s, len_opt) = match slice_spec.split_once(':') {
+            Some((a, b)) => (a.trim(), Some(b.trim())),
+            None => (slice_spec.trim(), None),
+        };
+        let mut start = off_s.parse::<isize>().ok()?;
+        if start < 0 {
+            start = (total + start).max(0);
+        }
+        if start > total {
+            start = total;
+        }
+        let end = match len_opt {
+            None => total,
+            Some(ls) => {
+                let l = ls.parse::<isize>().ok()?;
+                if l < 0 {
+                    (total + l).max(start)
+                } else {
+                    (start + l).min(total)
+                }
+            }
+        };
+        let sliced: String = chars[start as usize..end as usize].iter().collect();
+        let mut ev = EvalVal::literal(sliced);
+        ev.obfuscations = bound.obfuscations.clone();
+        ev.push_obf(ObfuscationKind::EnvVarSlice);
+        return Some(ev);
+    }
+
     None
 }

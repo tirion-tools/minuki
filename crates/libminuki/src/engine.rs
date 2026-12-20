@@ -35,7 +35,7 @@ pub(crate) fn run_behavior_engine(input: &str, raw_cfg: &InspectConfig) -> Repor
         };
     }
 
-    let lures = detect_lures(&doc.rendered_text, &doc.normalized_raw);
+    let lures = detect_lures(&doc.rendered_text, &doc.prose_text, &doc.normalized_raw);
     let mut env = EvalEnv::default();
     let mut graph = BehaviorGraph::default();
     if !doc.unicode_signals.is_empty() && !doc.rendered_text.is_empty() {

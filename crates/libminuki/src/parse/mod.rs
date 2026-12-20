@@ -34,9 +34,12 @@ pub(crate) enum ParsedSnippet {
         tree: Tree,
         #[cfg_attr(not(test), allow(dead_code))]
         had_errors: bool,
+        truncated: bool,
     },
-    #[allow(dead_code)]
-    Cmd(cmd::CmdScript),
+    Cmd {
+        script: cmd::CmdScript,
+        truncated: bool,
+    },
     TimedOut,
 }
 
@@ -89,18 +92,21 @@ pub(crate) fn choose_grammars(text: &str, hint: LangHint) -> Vec<Grammar> {
 }
 
 pub(crate) fn parse_with_grammar(text: &str, grammar: Grammar) -> ParsedSnippet {
-    let bounded = if text.len() > MAX_PARSE_BYTES {
+    let (bounded, truncated) = if text.len() > MAX_PARSE_BYTES {
         let mut end = MAX_PARSE_BYTES;
         while end > 0 && !text.is_char_boundary(end) {
             end -= 1;
         }
-        &text[..end]
+        (&text[..end], true)
     } else {
-        text
+        (text, false)
     };
 
     if grammar == Grammar::Cmd {
-        return ParsedSnippet::Cmd(cmd::parse_cmd(bounded));
+        return ParsedSnippet::Cmd {
+            script: cmd::parse_cmd(bounded),
+            truncated,
+        };
     }
 
     let mut parser = Parser::new();
@@ -124,6 +130,7 @@ pub(crate) fn parse_with_grammar(text: &str, grammar: Grammar) -> ParsedSnippet 
                 grammar,
                 tree,
                 had_errors,
+                truncated,
             }
         }
         None => ParsedSnippet::TimedOut,
@@ -165,12 +172,12 @@ fn looks_like_powershell(lower: &str) -> bool {
         || lower.contains("[text.encoding]")
         || lower.contains("powershell")
         || lower.contains("pwsh")
-        || lower.contains("iex")
-        || lower.contains("irm")
-        || lower.contains("iwr")
-        || lower.contains("gcm ")
-        || lower.contains("gal ")
-        || lower.contains("sal ")
+        || has_word(&lower, "iex")
+        || has_word(&lower, "irm")
+        || has_word(&lower, "iwr")
+        || has_word(&lower, "gcm")
+        || has_word(&lower, "gal")
+        || has_word(&lower, "sal")
         || lower.contains("i`")
         || lower.contains("&(")
         || lower.contains("& (")
@@ -181,6 +188,21 @@ fn looks_like_powershell(lower: &str) -> bool {
         || lower.contains("$env:")
         || (lower.trim_start().starts_with('$') && lower.contains('='))
         || (lower.trim_start().starts_with("if(") && lower.contains('{'))
+        || ((lower.contains("try {") || lower.contains("try{")) && lower.contains("catch"))
+}
+
+fn has_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    for (pos, _) in haystack.match_indices(needle) {
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after_pos = pos + nlen;
+        let after_ok = after_pos >= bytes.len() || !bytes[after_pos].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
 }
 
 fn looks_like_cmd(lower: &str) -> bool {

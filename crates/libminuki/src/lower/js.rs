@@ -65,7 +65,7 @@ fn walk_js_node_inner(
                     .child_by_field_name("value")
                     .map(|v| walk_js_node(v, src, visited, env, graph))
                     .unwrap_or_default();
-                env.set_var(&node_text(name, src), val.clone());
+                env.set_var(&node_text(name, src), val.clone(), graph);
                 return val;
             }
             EvalVal::default()
@@ -79,7 +79,7 @@ fn walk_js_node_inner(
                     .child_by_field_name("right")
                     .map(|v| walk_js_node(v, src, visited, env, graph))
                     .unwrap_or_default();
-                env.set_var(&node_text(left, src), val.clone());
+                env.set_var(&node_text(left, src), val.clone(), graph);
                 return val;
             }
             EvalVal::default()
