@@ -171,10 +171,15 @@ pub fn decide_moderation_plan(
             (ContentAction::None, BlockAction::None)
         }
         (Verdict::Suspicious, ActorProfile::BotLike | ActorProfile::LowHistory | ActorProfile::Unknown) => {
-            let content = suspicious_content_action(event.event_kind, untrusted);
-            if actor.profile == ActorProfile::BotLike {
+            let content = suspicious_content_action(event.event_kind);
+            if content == ContentAction::None {
                 behavioral_notes.push(
-                    "Bot-like account posted Suspicious content — minimized/closed for review (consider blocking in org settings)."
+                    "Unobfuscated Suspicious content in issue/PR/discussion — reporting in Job Summary only (never auto-closes or locks without Alarm evidence)."
+                        .to_string(),
+                );
+            } else if actor.profile == ActorProfile::BotLike {
+                behavioral_notes.push(
+                    "Bot-like account posted Suspicious content — minimized for review (consider blocking in org settings)."
                         .to_string(),
                 );
             }
@@ -252,29 +257,12 @@ fn alarm_content_action(kind: EventKind, critical_action: CriticalAction) -> Con
     }
 }
 
-fn suspicious_content_action(kind: EventKind, untrusted: bool) -> ContentAction {
+fn suspicious_content_action(kind: EventKind) -> ContentAction {
     match kind {
-        EventKind::Issue => {
-            if untrusted {
-                ContentAction::CloseAndLockIssue
-            } else {
-                ContentAction::None
-            }
-        }
-        EventKind::PullRequest => {
-            if untrusted {
-                ContentAction::CloseAndLockPullRequest
-            } else {
-                ContentAction::None
-            }
-        }
-        EventKind::Discussion => {
-            if untrusted {
-                ContentAction::CloseAndLockDiscussion
-            } else {
-                ContentAction::None
-            }
-        }
+        // MR-38: Never auto-close & lock a user's newly opened issue/PR/discussion on unobfuscated
+        // Suspicious content (e.g. a bug report quoting a project's own installer). Only `Alarm`
+        // (obfuscated/hidden/ClickFix/exfil) issues auto-close & lock.
+        EventKind::Issue | EventKind::PullRequest | EventKind::Discussion => ContentAction::None,
         EventKind::IssueComment
         | EventKind::PullRequestReview
         | EventKind::PullRequestReviewComment

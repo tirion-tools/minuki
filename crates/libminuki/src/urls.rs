@@ -217,6 +217,8 @@ fn extract_bare_download_targets(
                             | "-d"
                             | "--data"
                             | "-outfile"
+                            | "-outvariable"
+                            | "-ov"
                             | "-method"
                             | "-type"
                             | "-q"

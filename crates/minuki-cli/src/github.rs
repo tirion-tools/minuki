@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use libminuki::{Report, Severity, defang_host, inspect_document};
+use libminuki::{InspectConfig, Report, Severity, defang_host, inspect_with_config};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -33,6 +33,7 @@ pub struct GithubCheckOptions {
     pub block_contributors: bool,
     pub dry_run: bool,
     pub no_reputation: bool,
+    pub allow_domains: Vec<String>,
     pub step_summary_path: Option<PathBuf>,
     pub github_output_path: Option<PathBuf>,
 }
@@ -150,7 +151,9 @@ pub fn run_github_check(opts: &GithubCheckOptions) -> Result<GithubCheckOutcome,
         });
     };
 
-    let report = inspect_document(&event.body);
+    let mut cfg = InspectConfig::document();
+    cfg.extra_allowlist = opts.allow_domains.clone();
+    let report = inspect_with_config(&event.body, &cfg);
     let actor = assess_actor(&event, &report, opts);
     let plan = decide_moderation_plan(&event, &report, &actor, opts);
     let execution = execute_moderation_plan(&event, &plan, opts);

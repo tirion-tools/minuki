@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use github::{CriticalAction, GithubCheckOptions, print_github_outcome, run_github_check};
-use libminuki::{Report, Severity, inspect, inspect_document};
+use libminuki::{InspectConfig, Report, Severity, inspect, inspect_with_config};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -52,6 +52,10 @@ enum Commands {
         /// Minimum severity that causes exit code 2
         #[arg(long, value_enum, default_value_t = CliSeverity::High)]
         fail_on: CliSeverity,
+
+        /// Additional HTTPS installer domain(s) to allowlist (repeatable or comma-separated)
+        #[arg(long = "allow-domain", value_delimiter = ',')]
+        allow_domains: Vec<String>,
 
         /// Compatibility no-op (AST unfolding now runs natively in libminuki on stable Rust)
         #[arg(long, hide = true)]
@@ -115,6 +119,10 @@ enum Commands {
         /// Skip GitHub REST actor-substance reputation lookups
         #[arg(long)]
         no_reputation: bool,
+
+        /// Additional HTTPS installer domain(s) to allowlist (repeatable or comma-separated)
+        #[arg(long = "allow-domain", value_delimiter = ',')]
+        allow_domains: Vec<String>,
 
         /// Compatibility no-op (AST unfolding now runs natively in libminuki on stable Rust)
         #[arg(long, hide = true)]
@@ -180,6 +188,7 @@ fn main() -> ExitCode {
             json,
             quiet,
             fail_on,
+            allow_domains,
             no_deep,
         } => {
             let text = if stdin {
@@ -197,11 +206,13 @@ fn main() -> ExitCode {
             };
 
             let _ = no_deep;
-            let report = if document {
-                inspect_document(&text)
+            let mut cfg = if document {
+                InspectConfig::document()
             } else {
-                inspect(&text)
+                InspectConfig::default()
             };
+            cfg.extra_allowlist = allow_domains;
+            let report = inspect_with_config(&text, &cfg);
 
             if !quiet {
                 if json {
@@ -240,6 +251,7 @@ fn main() -> ExitCode {
             json,
             fail_on_detect,
             no_reputation,
+            allow_domains,
             no_deep,
         } => {
             let _ = no_deep;
@@ -281,6 +293,7 @@ fn main() -> ExitCode {
                 block_contributors,
                 dry_run,
                 no_reputation,
+                allow_domains,
                 step_summary_path: non_empty_env("GITHUB_STEP_SUMMARY").map(PathBuf::from),
                 github_output_path: non_empty_env("GITHUB_OUTPUT").map(PathBuf::from),
             };

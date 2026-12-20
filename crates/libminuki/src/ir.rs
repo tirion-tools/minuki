@@ -724,6 +724,38 @@ impl BehaviorGraph {
         }
     }
 
+    /// Promote HTTPS URLs matching caller-configured `extra_allowlist` hostnames to `Allowlisted`.
+    /// HTTP URLs are never promoted (preventing downgrade attacks even on allowlisted domains).
+    pub(crate) fn apply_extra_allowlist(&mut self, domains: &[String]) {
+        if domains.is_empty() {
+            return;
+        }
+        let matches_extra = |u: &ExtractedUrl| -> bool {
+            u.normalized.starts_with("https://")
+                && domains.iter().any(|d| u.host.eq_ignore_ascii_case(d))
+        };
+        for u in &mut self.extracted_urls {
+            if matches_extra(u) {
+                u.classification = UrlClassification::Allowlisted;
+            }
+        }
+        for eff in &mut self.effects {
+            match &mut eff.kind {
+                EffectKind::Fetch {
+                    source: FetchSource::Url(u),
+                    ..
+                }
+                | EffectKind::Run {
+                    target: ExecTarget::DirectRemote(FetchSource::Url(u)),
+                    ..
+                } if matches_extra(u) => {
+                    u.classification = UrlClassification::Allowlisted;
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn record_url(&mut self, url: ExtractedUrl) {
         if self.seen_urls.insert(url.normalized.clone()) {
             self.extracted_urls.push(url);

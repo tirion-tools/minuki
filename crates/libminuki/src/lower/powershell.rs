@@ -320,6 +320,41 @@ fn lower_ps_node_inner(
                     cur = mapped;
                     continue;
                 }
+                // MR-36: Bind `$_` / `$psitem` to upstream pipeline value inside `% { ... }` / `ForEach-Object { ... }`
+                let is_foreach_stage = idx > 0 && {
+                    let sraw = node_text(*stage, src).trim_start().to_ascii_lowercase();
+                    sraw.starts_with('%')
+                        || sraw.starts_with("foreach-object")
+                        || sraw.starts_with("foreach ")
+                        || sraw.starts_with("foreach{")
+                };
+                if is_foreach_stage && (cur.value_id.is_some() || cur.text.is_some()) {
+                    let prev_under = env.get_var("_").cloned();
+                    let prev_item = env.get_var("psitem").cloned();
+                    env.set_var("_", cur.clone(), graph);
+                    env.set_var("psitem", cur.clone(), graph);
+                    cur = lower_ps_node(
+                        *stage,
+                        src,
+                        cur.value_id,
+                        cur.text.clone(),
+                        next_is_pipe,
+                        visited,
+                        env,
+                        graph,
+                    );
+                    if let Some(v) = prev_under {
+                        env.set_var("_", v, graph);
+                    } else {
+                        env.vars.remove("_");
+                    }
+                    if let Some(v) = prev_item {
+                        env.set_var("psitem", v, graph);
+                    } else {
+                        env.vars.remove("psitem");
+                    }
+                    continue;
+                }
                 cur = lower_ps_node(
                     *stage,
                     src,
@@ -458,12 +493,14 @@ fn lower_ps_node_inner(
         }
 
         "string_literal" | "expandable_string_literal" | "verbatim_string_characters" => {
-            eval_ps_string(node, src, env)
+            eval_ps_string(node, src, visited, env, graph)
         }
 
         "variable" => {
             let raw = node_text(node, src);
-            let name = raw.trim_start_matches('$');
+            let name = raw
+                .trim_start_matches('$')
+                .trim_matches(|c| c == '{' || c == '}');
             if let Some(bound) = env.get_var(name).cloned() {
                 let mut ev = bound;
                 ev.push_obf(ObfuscationKind::VariableFold);
@@ -764,6 +801,19 @@ fn lower_ps_command(
         return eval_ps_new_object(&args, &obf, env, graph);
     }
 
+    // MR-37: If `iex` / `Invoke-Expression` is called with an expression that could not be
+    // statically resolved to either text or a tracked `ValueId`, record an uncertainty instead
+    // of silently returning `Clean`.
+    if matches!(name_low.as_str(), "iex" | "invoke-expression")
+        && stdin_val.is_none()
+        && !args.is_empty()
+        && args.iter().any(|a| a.text.is_none() && a.value_id.is_none())
+    {
+        graph.record_uncertainty(Uncertainty::UnresolvedDynamicTarget {
+            interpreter: name_low.clone(),
+        });
+    }
+
     let simple = SimpleCmd {
         name,
         args,
@@ -987,6 +1037,38 @@ fn eval_ps_invocation(
             let mut ev = EvalVal::literal(replaced);
             ev.obfuscations = base_val.obfuscations;
             ev.push_obf(ObfuscationKind::StringReplace);
+            return ev;
+        }
+    }
+
+    // 4b. `"...".Substring(start[, len])` (MR-37)
+    if member == "substring" {
+        let base_val = lower_ps_node(target_node, src, None, None, false, visited, env, graph);
+        let mut flat_args: Vec<EvalVal> = Vec::new();
+        for a in &arg_nodes {
+            flat_args.extend(collect_ps_array_items(*a, src, visited, env, graph));
+        }
+        if let Some(base_s) = base_val.text
+            && let Some(start) = flat_args
+                .first()
+                .and_then(|v| v.text.as_deref())
+                .and_then(parse_ps_int)
+        {
+            let chars: Vec<char> = base_s.chars().collect();
+            let s_idx = (start as usize).min(chars.len());
+            let end_idx = match flat_args
+                .get(1)
+                .and_then(|v| v.text.as_deref())
+                .and_then(parse_ps_int)
+            {
+                Some(len) => s_idx.saturating_add(len as usize).min(chars.len()),
+                None => chars.len(),
+            };
+            let sliced: String = chars[s_idx..end_idx].iter().collect();
+            graph.unfolded_snippets.push(sliced.clone());
+            let mut ev = EvalVal::literal(sliced);
+            ev.obfuscations = base_val.obfuscations;
+            ev.push_obf(ObfuscationKind::EnvVarSlice);
             return ev;
         }
     }
@@ -1293,7 +1375,11 @@ fn eval_ps_cast(
 ) -> EvalVal {
     let raw = node_text(node, src);
     let low = raw.to_ascii_lowercase();
-    if low.starts_with("[char]") || low.starts_with("[char[]]") {
+    if low.starts_with("[char]")
+        || low.starts_with("[char[]]")
+        || low.starts_with("[byte[]]")
+        || low.starts_with("[system.byte[]]")
+    {
         let inner = node
             .named_child(node.named_child_count().saturating_sub(1))
             .map(|c| collect_ps_array_items(c, src, visited, env, graph))
@@ -1308,6 +1394,7 @@ fn eval_ps_cast(
             }
         }
         if !out.is_empty() {
+            graph.unfolded_snippets.push(out.clone());
             let mut ev = EvalVal::literal(out);
             ev.push_obf(ObfuscationKind::CharCodeJoin);
             return ev;
@@ -1509,7 +1596,13 @@ fn collect_argument_expressions<'a>(arg_list: &Node<'a>) -> Vec<Node<'a>> {
     out
 }
 
-fn eval_ps_string(node: Node<'_>, src: &[u8], env: &EvalEnv) -> EvalVal {
+fn eval_ps_string(
+    node: Node<'_>,
+    src: &[u8],
+    visited: &mut usize,
+    env: &mut EvalEnv,
+    graph: &mut BehaviorGraph,
+) -> EvalVal {
     let raw = node_text(node, src);
     let is_single = raw.starts_with('\'');
     let inner = raw
@@ -1520,40 +1613,146 @@ fn eval_ps_string(node: Node<'_>, src: &[u8], env: &EvalEnv) -> EvalVal {
     if is_single {
         return EvalVal::literal(inner.replace("''", "'"));
     }
+
+    // MR-34: Evaluate embedded `$(...)` subexpressions and `$var` expansions inside PowerShell
+    // double-quoted strings (`iex "& { $(irm ...) } -Silent"`, `iex "$(irm ...)"`, `iex "$s"`)
+    // so downstream `iex` inherits any upstream `Fetch` / `Decode` `ValueId`!
+    let mut embedded_vids: Vec<ValueId> = Vec::new();
+    let mut embedded_obf: Vec<ObfuscationKind> = Vec::new();
+    collect_ps_embedded_values(
+        node,
+        src,
+        visited,
+        env,
+        graph,
+        &mut embedded_vids,
+        &mut embedded_obf,
+    );
+
     let (cleaned, had_bt) = strip_ps_backticks(inner);
-    let mut ev = EvalVal::literal(expand_ps_double_quoted_vars(&cleaned, env));
-    if had_bt {
-        ev.push_obf(ObfuscationKind::BacktickEscape);
+    let (expanded, var_vids, var_obf) = expand_ps_double_quoted_vars(&cleaned, env);
+    for v in var_vids {
+        if !embedded_vids.contains(&v) {
+            embedded_vids.push(v);
+        }
     }
-    ev
+    for o in var_obf {
+        if !embedded_obf.contains(&o) {
+            embedded_obf.push(o);
+        }
+    }
+    if had_bt && !embedded_obf.contains(&ObfuscationKind::BacktickEscape) {
+        embedded_obf.push(ObfuscationKind::BacktickEscape);
+    }
+
+    let merged_vid = graph.merge_values(&embedded_vids);
+    EvalVal {
+        text: Some(expanded),
+        value_id: merged_vid,
+        obfuscations: embedded_obf,
+    }
 }
 
-fn expand_ps_double_quoted_vars(s: &str, env: &EvalEnv) -> String {
+fn collect_ps_embedded_values(
+    node: Node<'_>,
+    src: &[u8],
+    visited: &mut usize,
+    env: &mut EvalEnv,
+    graph: &mut BehaviorGraph,
+    vids: &mut Vec<ValueId>,
+    obf: &mut Vec<ObfuscationKind>,
+) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "sub_expression" | "variable" => {
+                let ev = lower_ps_node(child, src, None, None, false, visited, env, graph);
+                if let Some(v) = ev.value_id
+                    && !vids.contains(&v)
+                {
+                    vids.push(v);
+                }
+                for o in ev.obfuscations {
+                    if !obf.contains(&o) {
+                        obf.push(o);
+                    }
+                }
+            }
+            _ => {
+                if child.named_child_count() > 0 {
+                    collect_ps_embedded_values(child, src, visited, env, graph, vids, obf);
+                }
+            }
+        }
+    }
+}
+
+fn expand_ps_double_quoted_vars(
+    s: &str,
+    env: &EvalEnv,
+) -> (String, Vec<ValueId>, Vec<ObfuscationKind>) {
     if !s.contains('$') {
-        return s.to_string();
+        return (s.to_string(), Vec::new(), Vec::new());
     }
     let mut out = String::with_capacity(s.len());
+    let mut vids = Vec::new();
+    let mut obf = Vec::new();
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'$' && i + 1 < b.len() && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_') {
-            let start = i + 1;
-            let mut end = start;
-            while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
-                end += 1;
-            }
-            let name = &s[start..end];
-            if let Some(val) = env.get_var(name).and_then(|v| v.text.as_deref()) {
-                out.push_str(val);
-                i = end;
-                continue;
+        if b[i] == b'$' && i + 1 < b.len() {
+            if b[i + 1] == b'{'
+                && let Some(rel_end) = s[i + 2..].find('}')
+            {
+                let name = &s[i + 2..i + 2 + rel_end];
+                if let Some(bound) = env.get_var(name) {
+                    if let Some(v) = bound.value_id
+                        && !vids.contains(&v)
+                    {
+                        vids.push(v);
+                    }
+                    for &o in &bound.obfuscations {
+                        if !obf.contains(&o) {
+                            obf.push(o);
+                        }
+                    }
+                    if let Some(val) = bound.text.as_deref() {
+                        out.push_str(val);
+                        i += rel_end + 3;
+                        continue;
+                    }
+                }
+            } else if b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_' {
+                let start = i + 1;
+                let mut end = start;
+                while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+                    end += 1;
+                }
+                let name = &s[start..end];
+                if let Some(bound) = env.get_var(name) {
+                    if let Some(v) = bound.value_id
+                        && !vids.contains(&v)
+                    {
+                        vids.push(v);
+                    }
+                    for &o in &bound.obfuscations {
+                        if !obf.contains(&o) {
+                            obf.push(o);
+                        }
+                    }
+                    if let Some(val) = bound.text.as_deref() {
+                        out.push_str(val);
+                        i = end;
+                        continue;
+                    }
+                }
             }
         }
         let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    (out, vids, obf)
 }
 
 fn strip_ps_backticks(s: &str) -> (String, bool) {
@@ -1585,7 +1784,10 @@ fn strip_ps_backticks(s: &str) -> (String, bool) {
 
 fn extract_ps_var_name(node: Node<'_>, src: &[u8]) -> String {
     let raw = node_text(node, src);
-    raw.trim().trim_start_matches('$').to_ascii_lowercase()
+    raw.trim()
+        .trim_start_matches('$')
+        .trim_matches(|c| c == '{' || c == '}')
+        .to_ascii_lowercase()
 }
 
 fn parse_ps_int(s: &str) -> Option<u32> {

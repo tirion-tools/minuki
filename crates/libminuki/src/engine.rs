@@ -46,6 +46,8 @@ pub(crate) fn run_behavior_engine(input: &str, raw_cfg: &InspectConfig) -> Repor
         lower_segment(seg, &mut env, &mut graph);
     }
 
+    graph.apply_extra_allowlist(&cfg.extra_allowlist);
+
     decide(
         input,
         graph,

@@ -255,6 +255,10 @@ pub struct InspectConfig {
     pub max_decoded_b64_bytes: usize,
     pub max_expanded_bytes: usize,
     pub document_mode: bool,
+    /// Optional caller-configured HTTPS installer hostnames (e.g. `mytool.dev`) treated as
+    /// allowlisted when fetched over HTTPS without obfuscation. HTTP downgrades are never allowed.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extra_allowlist: Vec<String>,
 }
 
 impl Default for InspectConfig {
@@ -265,6 +269,7 @@ impl Default for InspectConfig {
             max_decoded_b64_bytes: DEFAULT_MAX_DECODED_B64_BYTES,
             max_expanded_bytes: DEFAULT_MAX_EXPANDED_BYTES,
             document_mode: false,
+            extra_allowlist: Vec::new(),
         }
     }
 }
@@ -280,12 +285,29 @@ impl InspectConfig {
     }
 
     pub(crate) fn clamped(&self) -> Self {
+        let extra_allowlist = self
+            .extra_allowlist
+            .iter()
+            .take(128)
+            .map(|d| {
+                d.trim()
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
+            .filter(|d| !d.is_empty() && d.contains('.') && !d.contains(char::is_whitespace))
+            .collect();
         Self {
             max_input_bytes: self.max_input_bytes.clamp(64, HARD_MAX_INPUT_BYTES),
             max_rounds: self.max_rounds.clamp(1, 16),
             max_decoded_b64_bytes: self.max_decoded_b64_bytes.clamp(64, 65_536),
             max_expanded_bytes: self.max_expanded_bytes.clamp(256, HARD_MAX_INPUT_BYTES),
             document_mode: self.document_mode,
+            extra_allowlist,
         }
     }
 }
