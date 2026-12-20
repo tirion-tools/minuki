@@ -261,7 +261,7 @@ fn lower_ps_node_inner(
                 EvalVal::default()
             };
             if !lhs.is_empty() {
-                env.set_var(&lhs, val.clone());
+                env.set_var(&lhs, val.clone(), graph);
             }
             val
         }
@@ -594,6 +594,22 @@ fn lower_ps_command(
                 cmd_name_val = Some(ev);
             }
             "command_elements" => {
+                // When `tree-sitter-powershell` hits a syntax error inside plain POSIX-style args
+                // (e.g. `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs` where `.` in
+                // `--tlsv1.2` triggers an ERROR node that tears `https:` apart from `//host`),
+                // preserve the raw tokens cleanly as long as there is no PowerShell expression syntax.
+                if child.has_error() {
+                    let raw_elems = node_text(child, src);
+                    if !raw_elems.contains(['$', '(', '`', '{', '>']) {
+                        for tok in raw_elems.split_whitespace() {
+                            let cleaned = tok.trim_matches(['"', '\'']);
+                            if !cleaned.is_empty() {
+                                args.push(EvalVal::literal(cleaned));
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let mut ec = child.walk();
                 let elems: Vec<Node<'_>> = child.named_children(&mut ec).collect();
                 let mut ei = 0usize;

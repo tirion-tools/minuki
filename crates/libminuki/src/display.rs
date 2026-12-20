@@ -49,8 +49,10 @@ pub(crate) struct DisplaySegment {
 #[derive(Debug, Clone)]
 pub(crate) struct DisplayDocument {
     pub segments: Vec<DisplaySegment>,
-    /// Flattened rendered text for social-engineering lure & archive-password detection.
+    /// Flattened rendered text (prose + code) for ClickFix/FileFix detection & fast-exit check.
     pub rendered_text: String,
+    /// Rendered prose strictly outside fenced/indented code blocks and `<pre>` (for archive-password lures).
+    pub prose_text: String,
     /// Unicode-normalized raw text (used for comment-padding / raw inspection).
     pub normalized_raw: String,
     pub unicode_signals: Vec<ObfuscationKind>,
@@ -95,6 +97,7 @@ pub(crate) fn display_command(input: &str, max_bytes: usize) -> DisplayDocument 
     DisplayDocument {
         segments,
         rendered_text: norm.text.clone(),
+        prose_text: String::new(),
         normalized_raw: norm.text,
         unicode_signals: norm.signals,
         truncated: norm.truncated,
@@ -291,9 +294,18 @@ pub(crate) fn display_document(input: &str, max_bytes: usize) -> DisplayDocument
         }
     }
 
+    let mut prose_text = String::new();
+    for seg in &segments {
+        if seg.kind == SegmentKind::RenderedLine {
+            prose_text.push_str(&seg.text);
+            prose_text.push('\n');
+        }
+    }
+
     DisplayDocument {
         segments,
         rendered_text: rendered_prose,
+        prose_text,
         normalized_raw: norm.text,
         unicode_signals: norm.signals,
         truncated: norm.truncated,

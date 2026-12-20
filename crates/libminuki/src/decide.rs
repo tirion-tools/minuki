@@ -148,6 +148,17 @@ pub(crate) fn decide(
                             }
                         }
                     }
+                    if fetch_sources
+                        .iter()
+                        .any(|s| matches!(s, FetchSource::Dynamic { .. }))
+                    {
+                        let u = Uncertainty::UnresolvedDynamicTarget {
+                            interpreter: interpreter.clone(),
+                        };
+                        if !uncertainties.contains(&u) {
+                            uncertainties.push(u);
+                        }
+                    }
                     emit_remote_run_finding(
                         &fetch_sources,
                         interpreter,
@@ -428,7 +439,7 @@ fn emit_remote_run_finding(
         } else {
             format!("Downloads and runs code from {host_str} with copy-paste lure instructions.")
         };
-        findings.push(Finding {
+        let f = Finding {
             rule: if !is_obfuscated {
                 RuleId::R3
             } else if chain_obf.len() == 1 && chain_obf[0] == ObfuscationKind::EncodedCommand {
@@ -442,14 +453,20 @@ fn emit_remote_run_finding(
                 "Linked fetch from {host_str} executed via {interpreter} ({}).",
                 reasons.join(", ")
             ),
-        });
+        };
+        if !findings.contains(&f) {
+            findings.push(f);
+        }
     } else {
-        findings.push(Finding {
+        let f = Finding {
             rule: RuleId::R3,
             severity: Severity::High,
             summary: format!("Downloads and runs code from {host_str} without verifying the source."),
             detail: format!("Linked fetch from {host_str} executed via {interpreter}."),
-        });
+        };
+        if !findings.contains(&f) {
+            findings.push(f);
+        }
     }
 }
 

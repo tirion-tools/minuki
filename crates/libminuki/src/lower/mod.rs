@@ -26,7 +26,7 @@ use crate::types::{ObfuscationKind, Uncertainty, UrlClassification};
 use crate::urls::extract_urls;
 
 /// Hard caps on static AST evaluation to prevent DoS / infinite loops / zip bombs.
-pub(crate) const MAX_RECURSION_DEPTH: usize = 4;
+pub(crate) const MAX_RECURSION_DEPTH: usize = 6;
 pub(crate) const MAX_AST_DEPTH: usize = 48;
 pub(crate) const MAX_EVAL_STEPS: usize = 20_000;
 pub(crate) const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024;
@@ -102,7 +102,7 @@ impl EvalEnv {
         self.ast_depth = self.ast_depth.saturating_sub(1);
     }
 
-    pub(crate) fn set_var(&mut self, name: &str, val: EvalVal) {
+    pub(crate) fn set_var(&mut self, name: &str, val: EvalVal, graph: &mut BehaviorGraph) {
         let key = name.trim_start_matches('$').to_ascii_lowercase();
         if key.is_empty() || key.len() > 64 {
             return;
@@ -110,10 +110,13 @@ impl EvalEnv {
         if let Some(ref t) = val.text
             && t.len() > 16_384
         {
+            graph.record_uncertainty(Uncertainty::EvalBudgetExceeded);
             return;
         }
         if self.vars.len() < MAX_ENV_VARS || self.vars.contains_key(&key) {
             self.vars.insert(key, val);
+        } else {
+            graph.record_uncertainty(Uncertainty::EvalBudgetExceeded);
         }
     }
 
@@ -158,7 +161,11 @@ pub(crate) fn lower_text_with_grammar(
     env: &mut EvalEnv,
     graph: &mut BehaviorGraph,
 ) {
-    if env.depth >= MAX_RECURSION_DEPTH || !env.tick(graph) {
+    if env.depth >= MAX_RECURSION_DEPTH {
+        graph.record_uncertainty(Uncertainty::EvalBudgetExceeded);
+        return;
+    }
+    if !env.tick(graph) {
         return;
     }
     let trimmed = strip_prompt_and_label(text);
@@ -170,7 +177,12 @@ pub(crate) fn lower_text_with_grammar(
         Grammar::Bash => bash::lower_bash_text(trimmed, env, graph),
         Grammar::PowerShell => {
             match parse_with_grammar(trimmed, Grammar::PowerShell) {
-                ParsedSnippet::TreeSitter { tree, .. } => {
+                ParsedSnippet::TreeSitter {
+                    tree, truncated, ..
+                } => {
+                    if truncated {
+                        graph.record_uncertainty(Uncertainty::InputTruncated);
+                    }
                     powershell::lower_ps_tree(trimmed, &tree, env, graph);
                 }
                 ParsedSnippet::TimedOut => {
@@ -178,17 +190,29 @@ pub(crate) fn lower_text_with_grammar(
                         grammar: "powershell".into(),
                     });
                 }
-                ParsedSnippet::Cmd(_) => {}
+                ParsedSnippet::Cmd { .. } => {}
             }
         }
         Grammar::Cmd => {
-            let script = crate::parse::cmd::parse_cmd(trimmed);
-            cmd::lower_cmd_script(&script, env, graph);
+            match parse_with_grammar(trimmed, Grammar::Cmd) {
+                ParsedSnippet::Cmd { script, truncated } => {
+                    if truncated {
+                        graph.record_uncertainty(Uncertainty::InputTruncated);
+                    }
+                    cmd::lower_cmd_script(&script, env, graph);
+                }
+                _ => {}
+            }
         }
         #[cfg(feature = "js")]
         Grammar::JavaScript => {
             match parse_with_grammar(trimmed, Grammar::JavaScript) {
-                ParsedSnippet::TreeSitter { tree, .. } => {
+                ParsedSnippet::TreeSitter {
+                    tree, truncated, ..
+                } => {
+                    if truncated {
+                        graph.record_uncertainty(Uncertainty::InputTruncated);
+                    }
                     js::lower_js_tree(trimmed, &tree, env, graph);
                 }
                 ParsedSnippet::TimedOut => {
@@ -196,7 +220,7 @@ pub(crate) fn lower_text_with_grammar(
                         grammar: "javascript".into(),
                     });
                 }
-                ParsedSnippet::Cmd(_) => {}
+                ParsedSnippet::Cmd { .. } => {}
             }
         }
     }
@@ -515,7 +539,19 @@ fn lower_simple_command_inner(
         if !g_obf.contains(&ObfuscationKind::GlobbedBinary) {
             g_obf.push(ObfuscationKind::GlobbedBinary);
         }
-        return emit_interpreter_run("globbed shell", &arg_strs, cmd.stdin_val, &cmd.stdin_text, &cmd.redirect_in, &arg_value_ids, g_obf, env, graph);
+        return emit_interpreter_run(
+            "globbed shell",
+            &arg_strs,
+            cmd.stdin_val,
+            &cmd.stdin_text,
+            &cmd.redirect_in,
+            &cmd.redirect_out,
+            cmd.piped_out,
+            &arg_value_ids,
+            g_obf,
+            env,
+            graph,
+        );
     }
 
     // 2. Download primitives -> EffectKind::Fetch (+ optional EffectKind::Write or EffectKind::Send)
@@ -649,7 +685,19 @@ fn lower_simple_command_inner(
 
     // 5. Execution sinks (shells, PowerShell `iex`, script interpreters, direct file/UNC execution)
     if is_exec_interpreter(&base) {
-        return emit_interpreter_run(&base, &arg_strs, cmd.stdin_val, &cmd.stdin_text, &cmd.redirect_in, &arg_value_ids, obf, env, graph);
+        return emit_interpreter_run(
+            &base,
+            &arg_strs,
+            cmd.stdin_val,
+            &cmd.stdin_text,
+            &cmd.redirect_in,
+            &cmd.redirect_out,
+            cmd.piped_out,
+            &arg_value_ids,
+            obf,
+            env,
+            graph,
+        );
     }
 
     // Direct execution of a downloaded local file (`./setup.sh`, `a.bat`, `~/run.sh`) or remote UNC (`\\host\share\a.exe`)
@@ -692,6 +740,21 @@ fn lower_simple_command_inner(
             );
         }
         return (Some(sv), None);
+    }
+
+    // 6. Default pipeline stream-filter taint propagation (`sed`, `tr`, `grep`, `awk`, `head`,
+    //    `tail`, `xz`, `zcat`, `tac`, `sort`, `funzip`, `dd`, `select`, `Out-String`, etc.):
+    //    any intermediate non-sink command receiving a tracked stdin value and writing to stdout
+    //    or a redirected file preserves the dataflow link!
+    if let Some(in_val) = cmd.stdin_val {
+        if let Some(ref redir) = cmd.redirect_out
+            && let Some(path) = NormalizedPath::parse(redir)
+        {
+            graph.add_effect(EffectKind::Write { input: in_val, path }, obf);
+        }
+        if cmd.piped_out {
+            return (Some(in_val), None);
+        }
     }
 
     (None, None)
@@ -1407,7 +1470,34 @@ fn emit_fetch_and_optional_write(
 ) -> (Option<ValueId>, Option<String>) {
     let vid = graph.alloc_value();
     if urls.is_empty() {
-        // Download tool with a bare/dynamic argument (e.g. `irm $url`)
+        // Download tool with a bare/dynamic argument (e.g. `curl -s $u`, `curl -s ${u//Z/}`,
+        // `irm $url`): emit an explicit `FetchSource::Dynamic` so downstream `| sh` / `| iex`
+        // links to it instead of silently disappearing!
+        let dynamic_arg = args
+            .iter()
+            .copied()
+            .find(|a| !a.is_empty() && !a.starts_with('-'))
+            .unwrap_or("$dynamic");
+        graph.add_effect(
+            EffectKind::Fetch {
+                source: FetchSource::Dynamic {
+                    raw: dynamic_arg.to_string(),
+                },
+                output: vid,
+                tool: tool.to_string(),
+            },
+            obf.clone(),
+        );
+        let mut write_targets = extract_download_write_paths(tool, args, urls);
+        if let Some(redir) = redirect_out
+            && let Some(p) = NormalizedPath::parse(redir)
+            && !write_targets.contains(&p)
+        {
+            write_targets.push(p);
+        }
+        for path in write_targets {
+            graph.add_effect(EffectKind::Write { input: vid, path }, obf.clone());
+        }
         return (Some(vid), None);
     }
     for u in urls {
@@ -1742,6 +1832,8 @@ fn emit_interpreter_run(
     stdin_val: Option<ValueId>,
     stdin_text: &Option<String>,
     redirect_in: &Option<String>,
+    redirect_out: &Option<String>,
+    piped_out: bool,
     arg_value_ids: &[ValueId],
     obf: Vec<ObfuscationKind>,
     env: &mut EvalEnv,
@@ -1776,10 +1868,13 @@ fn emit_interpreter_run(
         }
     }
 
+    let executes_stdin_as_code = interpreter_executes_stdin(interp, args);
+
     // If decoded literal text arrived via pipe or here-string (`echo <b64> | base64 -d | sh`,
     // `bash <<< "curl -s ... | sh"`, `echo ... | rev | sh`), recursively parse it while
     // preserving outer obfuscation context!
-    if let Some(decoded) = stdin_text
+    if executes_stdin_as_code
+        && let Some(decoded) = stdin_text
         && !decoded.trim().is_empty()
         && (stdin_val.is_some()
             || matches!(interp, "sh" | "bash" | "zsh" | "dash" | "ksh" | "iex" | "invoke-expression"))
@@ -1817,33 +1912,48 @@ fn emit_interpreter_run(
         env.inherited_obf = prev_obf;
     }
 
-    // 1. Piped value into interpreter (`curl ... | sh`, `irm ... | iex`, `base64 -d | sh`)
+    // 1. Piped value into interpreter (`curl ... | sh`, `irm ... | iex`, `base64 -d | sh`).
+    //    When a local script file or non-exec inline filter is specified on the command line
+    //    (`curl api | python3 parse.py`, `curl api | node format.js`, `curl api | bash scripts/sum.sh`,
+    //    `curl api | perl -ne 'print if /x/'`), stdin is DATA, not code!
     if let Some(in_val) = stdin_val {
-        let run_id = graph.add_effect(
-            EffectKind::Run {
-                target: ExecTarget::Value(in_val),
-                interpreter: interp.to_string(),
-            },
-            obf.clone(),
-        );
-        // Check if upstream decode was undecodable -> explicit UndecodableBlob
-        let ancestors = graph.upstream_effects(run_id);
-        for aid in ancestors {
-            if matches!(
-                graph.effects[aid].kind,
-                EffectKind::Decode { decodable: false, .. }
-            ) {
-                graph.record_uncertainty(Uncertainty::UndecodableEncodedPayload);
-                graph.add_effect(
-                    EffectKind::Run {
-                        target: ExecTarget::UndecodedBlob,
-                        interpreter: interp.to_string(),
-                    },
-                    obf.clone(),
-                );
+        if executes_stdin_as_code {
+            let run_id = graph.add_effect(
+                EffectKind::Run {
+                    target: ExecTarget::Value(in_val),
+                    interpreter: interp.to_string(),
+                },
+                obf.clone(),
+            );
+            // Check if upstream decode was undecodable -> explicit UndecodableBlob
+            let ancestors = graph.upstream_effects(run_id);
+            for aid in ancestors {
+                if matches!(
+                    graph.effects[aid].kind,
+                    EffectKind::Decode { decodable: false, .. }
+                ) {
+                    graph.record_uncertainty(Uncertainty::UndecodableEncodedPayload);
+                    graph.add_effect(
+                        EffectKind::Run {
+                            target: ExecTarget::UndecodedBlob,
+                            interpreter: interp.to_string(),
+                        },
+                        obf.clone(),
+                    );
+                }
             }
+            return (None, None);
         }
-        return (None, None);
+        // Not executing stdin as code: if output is redirected or piped onward (e.g. `curl u | perl -pe ... | sh`),
+        // propagate taint AND still check Step 5 below in case the local script file itself was downloaded!
+        if let Some(redir) = redirect_out
+            && let Some(path) = NormalizedPath::parse(redir)
+        {
+            graph.add_effect(EffectKind::Write { input: in_val, path }, obf.clone());
+        }
+        if piped_out {
+            return (Some(in_val), None);
+        }
     }
 
     // 2. Direct ValueId arguments (`iex (irm ...)`, `bash <(curl ...)`, `eval "$(... | base64 -di)"`)
@@ -2842,4 +2952,112 @@ pub(crate) fn glob_matches(pat: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// Returns `true` when `interp` invoked with `args` actually executes **stdin as code**
+/// (`curl url | sh`, `curl url | bash -s -- foo`, `curl url | python3`, `curl url | python3 -`,
+/// `irm url | iex`), and `false` when a local script file or non-exec inline filter is passed
+/// (`curl api | python3 parse.py`, `curl api | node format.js`, `curl api | bash scripts/sum.sh`,
+/// `curl api | perl -ne 'print if /x/'`).
+fn interpreter_executes_stdin(interp: &str, args: &[&str]) -> bool {
+    if matches!(
+        interp,
+        "iex" | "invoke-expression" | "icm" | "invoke-command" | "eval"
+    ) {
+        return true;
+    }
+
+    if matches!(interp, "sh" | "bash" | "zsh" | "dash" | "ksh") {
+        let mut i = 0usize;
+        while i < args.len() {
+            let a = args[i];
+            if a == "--" || a == "-" {
+                // `bash -s -- arg1` or `bash -` reads script from stdin!
+                return true;
+            }
+            if a.starts_with('-') && a.len() > 1 {
+                // `-s` explicitly reads commands from stdin (remaining args are `$1 $2 ...`).
+                if !a.starts_with("--") && a[1..].contains('s') {
+                    return true;
+                }
+                // `-o pipefail` consumes the next token as an option value, not a script file.
+                if a == "-o" || a == "+o" {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            // Positional script path (`bash scripts/summarise.sh`): runs the script file, NOT stdin!
+            // Ignore block/wrapper punctuation or keywords (e.g. `}` from `try { ... | sh } catch {}`).
+            if looks_like_script_file_arg(a) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    if matches!(
+        interp,
+        "python" | "python2" | "python3" | "node" | "perl" | "ruby" | "php"
+    ) {
+        let mut i = 0usize;
+        while i < args.len() {
+            let a = args[i];
+            if a == "-" {
+                return true;
+            }
+            if a == "--" {
+                return i + 1 >= args.len();
+            }
+            if a.starts_with('-') && a.len() > 1 {
+                // Inline program flags (`perl -ne '...'`, `perl -pe '...'`, `perl -e '...'`,
+                // `ruby -e '...'`, `node -e '...'`, `php -r '...'`, `python3 -c '...'`):
+                // stdin is DATA unless the inline program explicitly runs exec/eval/system!
+                let is_inline_code_flag = matches!(a, "-e" | "-E" | "-r" | "-c" | "--eval")
+                    || (matches!(interp, "perl" | "ruby")
+                        && !a.starts_with("--")
+                        && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                        && a[1..].contains(['e', 'E']));
+                if is_inline_code_flag {
+                    let code = args.get(i + 1).copied().unwrap_or("").to_ascii_lowercase();
+                    return code.contains("eval")
+                        || code.contains("exec(")
+                        || code.contains("system(")
+                        || code.contains("child_process");
+                }
+                // Flags taking an argument
+                if matches!(a, "-m" | "-I" | "-M" | "-W" | "-X") {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            // Positional script file (`python3 parse.py`, `node format.js`): stdin is DATA!
+            if looks_like_script_file_arg(a) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    // PowerShell / cmd / wscript / cscript / etc.
+    true
+}
+
+fn looks_like_script_file_arg(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    if trimmed.is_empty()
+        || !trimmed.chars().any(|c| c.is_ascii_alphanumeric())
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "catch" | "finally" | "else" | "fi" | "done" | "then" | "do" | "esac"
+        )
+    {
+        return false;
+    }
+    NormalizedPath::parse(trimmed).is_some()
 }

