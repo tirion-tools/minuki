@@ -2,56 +2,21 @@
 
 All notable changes to Minuki are documented here.
 
-## v0.5.5 — 2026-12-19
+## v0.1.0 — Clean Behavior-Engine Reboot
 
-- Closed 4 document-mode prefilter bypass and parity gaps in `prefilter.rs` and `document.rs`: HTML `<pre>` / `&vert;` / numeric entity (`&#...;`) split-tag evasion, Markdown mid-word bold splits (`**cu**rl`, `c**u**rl`), invisible/styled Unicode parity (`U+00AD`, `U+034F`, `U+061C`, `U+180E`, NFKC Mathematical Alphanumeric/superscript/enclosed letters, Armenian/Cherokee confusables), and missing `rules.rs` keywords (`set-mppreference`, `amsiinitfailed`, `amsiutils`, `windefend`, `disablerealtimemonitoring`, `icm`, `invoke-command`, `netcat`, `/dev/udp/`).
+Architectural reboot replacing overlapping regex/string-stripping passes with a single 5-stage `tree-sitter` + Effect/Dataflow IR engine on 100% stable Rust:
 
-## v0.5.4 — 2026-12-19
-
-- Added a zero-allocation, single-pass fast prefilter (`libminuki::may_contain_command_lure`) and wired it as a document-mode fast-exit in `inspect_document` so ordinary prose and plain-URL comments/emails skip Markdown/HTML parsing and deobfuscation with zero drift from `libminuki`'s ruleset.
-- Fixed `is_short_exec_line` in `document.rs` to strip shell/PowerShell escape splits (`""`, `''`, backticks, `^`, `\`, `$@`/`$*`/`$9`) so obfuscated plain-text two-step attacks (`b""ash a`, `b\ash a`) are tracked by `CrossBlockTracker`.
-- Extended `line_looks_like_command` to extract plain-text PowerShell `&("i"+"ex")` lines and `v0.5.3` WAF forms (`{curl,...}`, `/???/c?rl`, `aria2c`, `openssl s_client`, `nc`/`ncat`/`socat`, `/dev/tcp/`, `<<<`, `| xxd`) alongside earlier snippets, and eliminated per-line `Vec<char>`/`String` heap allocations on clean prose lines.
-
-## v0.5.3 — 2026-12-19
-
-- Closed 21 classic WAF / OWASP CRS 932 command-injection bypass expressions: POSIX `$IFS` / `${IFS}` separators, empty-variable (`$@`, `$*`, `$9`, `${x}`) and empty-command-substitution (`$()`, `` `` ``) token splits, mid-word backslash-newline continuations, Bash brace expansion (`{curl,-s,...}|{bash,}`), `xxd -r -p | sh` hex pipelines, here-string execution (`sh<<<$(curl ...)`), globbed binary paths (`/???/c?rl | /???/b?sh`), PowerShell `Get-Command` `?` wildcards, and non-local reverse-shell / interpreter one-liners (`php`/`perl`/`ruby` eval-fetch, `/dev/tcp`, `openssl s_client | sh`, `nc`/`ncat`/`socat | sh`, `aria2c`/`axel`/`lwp-download`).
-- Added WAF bypass regression cases to `scripts/release_validate.py` and added OWASP CRS `REQUEST-932-APPLICATION-ATTACK-RCE` to `scripts/threat_watch.py` and `docs/threat-watch.md`.
-
-## v0.5.2 — 2026-12-19
-
-- Fixed document-mode Unicode obfuscation (`Homoglyph`, `BidiOverride`, `InvisibleUnicode`, `FullwidthAscii`) not upgrading untrusted `High` findings to `Critical` (`R1`), while keeping allowlisted official installers quiet.
-- Added GitHub Marketplace branding and metadata in `action.yml`, SLSA build provenance attestations in `release.yml`, `SECURITY.md`, `CHANGELOG.md`, and a complete Marketplace Quick Start in `README.md`.
-
-## v0.5.1 — 2026-12-19
-
-- Caught plain-text two-step download-and-execute commands written outside code blocks (`curl ... -o a` followed by `bash a`, `./a`, `.\a.exe`, etc.).
-- Added `pull_request` / `pull_request_target` (close + lock spam PR) and `pull_request_review` (GraphQL minimize spam review) support to `minuki github-check`.
-- Updated `rustls` to `0.23.49`.
-
-## v0.5.0 — 2026-12-19
-
-- Replaced hand-rolled Markdown, HTML, URL/PSL, Unicode confusable/NFKC, and Base64 parsers in `libminuki` with vetted pure-Rust crates (`pulldown-cmark`, `html5gum`, `url`, `psl`, `unicode-security`, `unicode-normalization`, `base64`), keeping `#![forbid(unsafe_code)]` and zero C/FFI dependencies.
-- Added optional bounded Airbus CERT `minusone` AST deobfuscation (PowerShell + JavaScript, including `GzipStream`/`DeflateStream`) to the ephemeral GitHub Action binary (`minuki-action-linux-x86_64`).
-- Fixed wrapped download detection, non-canonical Base64 trailing bits, undecodable executed Base64 literals, NFKC/CJK false positives, HTML regex redirect tracking, and quadratic `>` redirection DoS.
-- Aligned `minuki github-check` CLI defaults with the Action (`minimize`, no auto-block by default).
-- Added `proptest` invariants, Criterion benchmarks, nightly 256 KiB `cargo-fuzz`, and pre-release GH Archive + sanitized Atomic Red Team validation (`scripts/release_validate.py`).
-
-## v0.4.0 — 2026-12-19
-
-- Linearized remaining quadratic passes in `deobfuscate.rs`, added cross-code-block filename tracking, Markdown bold-split and unclosed `<pre>` extraction, and enforced strict `Info` severity on benign corpus entries.
-
-## v0.3.1 — 2026-12-19
-
-- Added `chain.rs` filename-tracked download-then-execute chains to eliminate false alarms on Dockerfiles, CI YAML, setup guides, and tracebacks while closing execution wrapper gaps.
-
-## v0.3.0 — 2026-12-19
-
-- Hardened scanner against 64 KiB backtick stalls and snippet/size truncation bypasses, tightened installer allowlist normalization, scoped R5 credential rules, and added HTML `<pre>`/entity extraction.
-
-## v0.2.0 — 2026-12-18
-
-- Added FileFix Explorer lures, CrashFix (`finger.exe`), DNS-TXT cradles, headless `conhost`, macOS AMOS (`osascript`/quarantine stripping), `iex`-free PowerShell (`[ScriptBlock]::Create`, wildcard `gcm`), and public WebDAV UNC execution.
-
-## v0.1.0 — 2026-12-18
-
-- Initial release of `libminuki`, `minuki-cli`, and the GitHub Repo Shield Action.
+- **5-stage `libminuki` behavior engine (`Display → Parse → Static Eval → BehaviorGraph → Decide`):**
+  - Replaced legacy `prefilter.rs`, `document.rs`, `deobfuscate.rs`, `chain.rs`, `installer.rs`, and `rules.rs` with CommonMark/HTML5 Display rendering (`display.rs`), bounded `tree-sitter` Bash/PowerShell/JavaScript + `cmd.exe` parsing (`parse/`), bounded AST static evaluation with pure-Rust `flate2` `GzipStream`/`DeflateStream` decompression (`lower/`), linked `BehaviorGraph` IR (`ir.rs`), and link-only decisions (`decide.rs`).
+  - Added orthogonal `Verdict::{Clean, Uncertain, Suspicious, Alarm}` and structured `Uncertainty` diagnostics (`ParseTimeout`, `EvalBudgetExceeded`, `InputTruncated`, `UndecodableEncodedPayload`, `UnresolvedDynamicTarget`).
+  - Scoped invisible Unicode detection to ASCII-wedged positions so emoji ZWJ and Persian/Arabic ZWNJ prose never escalate clean installers.
+  - Added password-protected archive lure detection (`lures.rs`, `Suspicious`/`R4`) requiring both an untrusted archive/file-host download URL and an explicit password cue in the same comment.
+  - Made JavaScript AST unfolding a default-on Cargo feature (`js`) so offline shell-only consumers can opt out via `--no-default-features`.
+  - Guarded `tree-sitter-bash` against non-Latin-1 code points after `{` (`scanner.c` `isdigit` UB).
+- **Single stable-Rust `minuki-cli` + GitHub Actor-Substance Policy:**
+  - Retired the nightly-only `minusone` sidecar (`minusone_pass.rs`); PowerShell `GzipStream`, `ForEach-Object` hex/XOR, and JavaScript `child_process` unfolding now run natively in `libminuki` on stable Rust in one release binary (`minuki-linux-x86_64`).
+  - Added `reputation.rs` (`GITHUB_TOKEN`-safe REST lookups firing only on flagged non-maintainer events, degrading safely to `Unknown` on API errors, zero persistence) and `policy.rs` (`Verdict × ActorProfile` moderation policy table).
+- **Verification:**
+  - Metamorphic variation suite (`tests/variations.rs`): `0 / 7,909` failed (down from `638 / 7,909` on the legacy `v0.5.5` engine, including `0 / 1,892` harmless-pair false positives).
+  - Release latency across 151 corpus items (`30,200` runs): `p50 = 51.4 µs`, `p95 = 211.6 µs`, `p99 = 380.2 µs`.
+  - Pre-release dataset validation across two independent GH Archive hours (`2025-01-15-15` with `21,362` comments and held-out `2025-02-15-15` with `11,471` comments): `0` errors and `0` unexplained false positives (`32,833` total comments), `25/25` synthetic obfuscation/WAF/GzipStream/JS cases, and `6/6` sanitized MIT Atomic Red Team templates.

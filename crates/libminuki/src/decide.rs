@@ -245,14 +245,14 @@ pub(crate) fn decide(
     // ------------------------------------------------------------------------
     // 3. Evaluate `Weaken` (Defender / AMSI / Gatekeeper tampering)
     // ------------------------------------------------------------------------
-    let weaken_mechs: Vec<&str> = graph
-        .effects
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EffectKind::Weaken { mechanism } => Some(mechanism.as_str()),
-            _ => None,
-        })
-        .collect();
+    let mut weaken_mechs: Vec<&str> = Vec::new();
+    for e in &graph.effects {
+        if let EffectKind::Weaken { mechanism } = &e.kind
+            && !weaken_mechs.contains(&mechanism.as_str())
+        {
+            weaken_mechs.push(mechanism.as_str());
+        }
+    }
     if !weaken_mechs.is_empty() {
         let sev = if saw_linked_remote_run || has_any_hide || !all_obf.is_empty() {
             Severity::Critical

@@ -1,96 +1,108 @@
 # Architecture
 
-One static pure-Rust analysis core (`libminuki`) shared by a CLI and GitHub moderation shield (`minuki-cli` + GitHub Action), with a planned desktop guard (`minuki-desktop`) and email client integration.
+One static behavior engine (`libminuki`) shared by a CLI and GitHub moderation shield (`minuki-cli` + GitHub Action), plus offline consumers such as email phishing pipelines and a planned desktop clipboard guard (`minuki-desktop`).
 
 ```text
-                     ┌────────────────────────────────────────────┐
-                     │             libminuki (pure Rust)          │
-                     │  - #![forbid(unsafe_code)], zero C/FFI     │
-                     │  - CommonMark + HTML5 snippet extraction   │
-                     │  - Unicode confusables / NFKC / bidi       │
-                     │  - Fixed-point static deobfuscator (<= 8)  │
-                     │  - Filename-tracked chain & intent rules   │
-                     │  - Allowlist (URL + PSL) & plain summaries │
-                     └───────────────┬──────────────┬─────────────┘
-                                     │              │
-               ┌─────────────────────┘              └──────────────────────┐
-               ▼                                                           ▼
-┌────────────────────────────────────┐                       ┌──────────────────────────────┐
-│     minuki-cli / GitHub Action     │                       │   minuki-desktop (planned)   │
-│  - Local CLI (`minuki check`)      │                       │  - Clipboard watcher         │
-│  - Optional `minusone` AST pass    │                       │  - Win+R / shell paste guard │
-│    (PowerShell + JS, Action build) │                       │  - Optional pre-exec hook    │
-│  - GitHub Repo Shield moderation   │                       │  - 100% offline, < 1 ms      │
-│  - Defanged IOC & T&S job summary  │                       └──────────────────────────────┘
-└────────────────────────────────────┘
+           ┌──────────────────────────────────────────────────────────────────┐
+           │                 libminuki (offline, stable Rust)                 │
+           │                                                                  │
+           │  1. Display   CommonMark (pulldown-cmark) + HTML5 (html5gum)     │
+           │               + ASCII-scoped Unicode confusables / bidi          │
+           │       │                                                          │
+           │  2. Parse     tree-sitter-bash, tree-sitter-powershell,          │
+           │               tree-sitter-javascript (opt-out feature `js`),     │
+           │               and pure-Rust cmd.exe parser                       │
+           │       │                                                          │
+           │  3. Eval      Bounded AST static evaluator + pure-Rust flate2    │
+           │               (variables, -f, -join, [char], Base64, GzipStream) │
+           │       │                                                          │
+           │  4. Describe  Unified BehaviorGraph of effects + DataLinks       │
+           │               + explicit Uncertainty ("Couldn't tell")           │
+           │       │                                                          │
+           │  5. Decide    Reads ONLY BehaviorGraph + LureSignals             │
+           │               → Verdict::{Clean, Uncertain, Suspicious, Alarm}   │
+           └───────────────────────────────┬──────────────────────────────────┘
+                                           │
+                      ┌────────────────────┴────────────────────┐
+                      ▼                                         ▼
+     ┌────────────────────────────────────┐    ┌────────────────────────────────┐
+     │     minuki-cli / GitHub Action     │    │  Offline Consumers (planned)   │
+     │  - Local CLI (`minuki check`)      │    │  - Email phishing pipelines    │
+     │  - GitHub REST actor-substance     │    │    (`--no-default-features`)   │
+     │    reputation (flagged items only) │    │  - Desktop clipboard / shell   │
+     │  - Verdict × ActorProfile policy   │    │    guard (`minuki-desktop`)    │
+     │  - Defanged IOC & T&S job summary  │    └────────────────────────────────┘
+     └────────────────────────────────────┘
 ```
 
 ---
 
 ## 1. Shared Core (`libminuki`)
 
-Pure-Rust library compiled with `#![forbid(unsafe_code)]`, zero C/FFI dependencies, zero network calls, and zero process execution. Memory and CPU are strictly bounded per input (264 KiB document cap, 64 KiB per-snippet cap, max 8 unfolding rounds, capped decoded Base64 size, and linear-time passes).
+`libminuki` compiles on stable Rust with `#![forbid(unsafe_code)]`, zero network calls, and zero process execution. Every stage is bounded in memory, time, and recursion depth (256 KiB document cap, 64 KiB parse cap, 150 ms parse timeout, 10,000 AST node cap, 20,000 eval step cap, 64 KiB decompression cap).
 
-### 1.1 Standard Parsing & Normalization
-Built on vetted pure-Rust crates rather than hand-rolled parsers:
-- **Markdown & HTML extraction:** `pulldown-cmark` (fenced/indented code blocks, inline code, blockquotes, lists) and `html5gum` (`<pre>`, split inline tags, HTML entities such as `&vert;`). Also extracts plain-text command lines outside code blocks for two-step chain tracking.
-- **Unicode spoofing (`unicode-security`, `unicode-normalization`):** detects and records bidirectional overrides (`U+202E`, `U+2066`–`U+2069`), zero-width/invisible characters (`U+200B`–`U+200D`, `U+FEFF`), UTS #39 mixed-script homoglyphs, and fullwidth ASCII shell operators while ignoring ordinary CJK/non-Latin prose and everyday symbols.
-- **URL & domain normalization (`url`, `psl`):** normalizes schemes, `../` path traversals, userinfo spoofing, decimal/hex IPs, and registrable domains before allowlist evaluation.
-- **Base64 (`base64`):** decodes canonical and non-canonical Base64 (UTF-8 and UTF-16LE) and flags unreadable or oversized executed Base64 literals.
+### Stage 1 — Display (`display.rs`, `unicode.rs`)
+Renders raw comments into the exact command text a reader sees before any fast-exit check:
+- **CommonMark & HTML5:** uses `pulldown-cmark` (fenced/indented code blocks, inline code, tables, strikethrough, blockquotes, lists) and `html5gum` (`<pre>`, split inline tags, HTML entities such as `&vert;` and `&#124;` with Base64 case preserved).
+- **ASCII-scoped Unicode normalization (`unicode-security`, `unicode-normalization`):** detects bidirectional overrides, UTS #39 mixed-script homoglyphs, fullwidth ASCII operators, and invisible characters only when wedged between visible ASCII characters — ordinary emoji ZWJ sequences, Persian/Arabic ZWNJ, and CJK prose are never flagged as obfuscation.
+- **Sound post-Display fast exit:** `is_plain_prose()` runs *after* Display rendering and never triggers on truncated inputs, eliminating prefilter/parser drift.
 
-### 1.2 Static Deobfuscation Passes (Fixed-Point, Max 8 Rounds)
-Statically unfolds disguised commands without executing anything:
-- **PowerShell:**
-  - Backtick evasion (``i`r`m``, ``i`e`x``), `-f` format strings, string concatenation, `[char[]]` / `-join` / `[string]::Join`, `.Replace(...)`
-  - `-EncodedCommand` / `-enc` / `-e` (UTF-16LE Base64) and `[Convert]::FromBase64String(...)`
-  - Single-line variable assignment folding (`$a="..."; $b="..."; iex (irm $a$b)`)
-- **POSIX Shell (`sh` / `bash` / `zsh`):**
-  - `echo <b64> | base64 -d | sh`, `echo <hex> | xxd -r -p | sh`, ANSI-C hex quotes (`$'\x63...'`), `printf '\x...'`, `rev`
-  - Quote/backslash splitting (`c''u\rl`), mid-word backslash-newline continuations (`cu\\\nrl`), `$IFS` / `${IFS}` separators, empty-variable/command-substitution splits (`c$@url`, `c${x}url`, `c$()url`, ``c``url``), and Bash brace expansion (`{curl,-s,...}|{bash,}`)
-  - Simple variable concatenation (`u=http://...; curl -s $u | sh`)
-- **Windows `cmd` / LOLBins:**
-  - `^` caret escaping (`c^u^r^l`, `m^s^h^t^a`) and `%COMSPEC:~...%` environment variable slicing
-  - `mshta`, `msiexec`, `certutil -urlcache`, `bitsadmin /transfer`, `regsvr32 /i:`, `rundll32`, `wscript`/`cscript`, `conhost --headless`, `finger.exe`, DNS-TXT cradles (`nslookup` / `Resolve-DnsName`), public WebDAV UNC paths, and FileFix Explorer lures
+### Stage 2 — Parse (`parse/`)
+Routes each rendered segment to one or more structural grammars:
+- **`tree-sitter-bash`** (with a pre-parse guard ensuring non-Latin-1 code points never hit upstream C scanner `isdigit` UB)
+- **`tree-sitter-powershell`**
+- **`tree-sitter-javascript`** (behind default-on Cargo feature `js`; disable with `--no-default-features` for shell-only consumers)
+- **Pure-Rust `cmd.exe` parser** (`^` caret escaping ignoring git `HEAD^1`, `set`, `%VAR:~a,b%` slicing)
 
-### 1.3 Dataflow Chains & Intent Rules
-- **Filename-tracked chains (`chain.rs`):** tracks downloaded output files (`curl -o`, `wget -O`, `aria2c`, `axel`, `iwr -OutFile`, redirections) across lines and code blocks, unwrapping command wrappers (`env`, `sudo`, `timeout`, `nohup`, `nice`, etc.), and flags execution only when the downloaded file itself is run or passed to an interpreter.
-- **Rule classes:**
-  - **`R1` Obfuscated download-and-execute (Critical):** download primitive chained to execution (including process substitution, here-strings, globbed paths like `/???/c?rl`, PowerShell `[ScriptBlock]::Create`, wildcard `gcm`/`Get-Command`, `sal` alias remapping, or `osascript` / Gatekeeper quarantine stripping) combined with obfuscation or stealth evasion flags.
-  - **`R2` Encoded shell execution (Critical / High):** decoded `powershell -enc` or `base64 -d | sh` payloads with malicious intent, or unreadable/oversized executed Base64 literals.
-  - **`R3` Unobfuscated download-and-execute from untrusted host (High):** direct `curl | sh`, `irm | iex`, tracked two-step download-then-run, or remote socket/interpreter eval cradles (`/dev/tcp`, `openssl s_client | sh`, `nc`/`socat | sh`, PHP/Perl/Ruby inline eval-fetch) to a non-allowlisted host.
-  - **`R4` ClickFix / FileFix lure framing (Context multiplier):** surrounding instructions telling the reader to press `Win+R`, `Win+X`, or `Ctrl+L` in File Explorer and paste a command.
-  - **`R5` Credential / Defender / Gatekeeper tampering (High):** concrete credential paths paired with a read/upload command, or `Add-MpPreference` / `spctl --master-disable` tampering.
+### Stage 3 — Bounded Static Eval (`lower/`)
+Walks each CST with hard step, depth, and byte budgets:
+- **Bash:** pipelines, lists, subshells, `redirected_statement` (including `/dev/tcp` FD binding and `<&3`), here-strings, process substitution, quote/backslash/empty-var splits, `$IFS`, ANSI-C `$'...'` quotes, and single-level brace commands.
+- **PowerShell:** backticks, `+` concat, `-f` format operator, `[char]`/`[char[]]` casts, `-join`, `[string]::Join`, `.Replace(...)`, negative reverse slices, `ForEach-Object` hex/XOR loops, `[Convert]::FromBase64String`, pure-Rust `flate2` `GzipStream`/`DeflateStream` decompression, `&(...)` / `&(gcm ...)` call operators, `[ScriptBlock]::Create`, and `Net.WebClient`.
+- **JavaScript:** variable binding, `+`/template concat, `atob`, `Buffer.from(..., 'base64')`, `String.fromCharCode`, `fetch`+`eval`, and `child_process.execSync`.
+- **Single wrapper peeler (`lower/mod.rs`):** peels `sudo`, `env`, `timeout`, `nohup`, `nice`, `doas`, `wsl`, `su -c`, `bash -lc`, `cmd /c`, `powershell -c`/`-enc`, `conhost --headless`, `start /min`, `find -exec`, `docker run`, `ssh`, `trap`, `eval`, and generic prefix wrappers in one place.
 
-### 1.4 Allowlist & False-Positive Control
-Official installers (`sh.rustup.rs`, Homebrew, `uv`, Docker, etc.) are allowlisted only when unobfuscated, over HTTPS, without path traversal or userinfo tricks, and without stealth evasion flags or secondary untrusted URLs. Every report returns `severity` (`Info | Low | Medium | High | Critical`), unfolded text, defanged hosts, and plain-language reasons.
+### Stage 4 — Effect & Dataflow IR (`ir.rs`)
+Every grammar lowers into one shared `BehaviorGraph` of structured effects (`Fetch`, `Decode`, `Write`, `Run`, `ReadSecret`, `Send`, `Weaken`, `Hide`) linked by explicit `DataLink`s (pipes, command substitutions, variable bindings, and normalized file paths including `mv`/`cp`/`cat`/`tee`).
 
----
+Unrelated commands in the same script (`curl https://api.example/x` followed by `bash build.sh`) produce separate effects with no `DataLink` between them and stay `Clean`.
 
-## 2. CLI & GitHub Repo Shield (`minuki-cli`)
-
-### 2.1 Optional AST Pass (`--features minusone`)
-The standalone CLI release binary (`minuki-linux-x86_64`) is built on stable Rust with zero C/FFI dependencies. The ephemeral GitHub Action binary (`minuki-action-linux-x86_64`) optionally enables Airbus CERT's `minusone` AST deobfuscator (PowerShell + JavaScript, including `GzipStream`/`DeflateStream` decompression), bounded to 32 KiB per snippet, max 12 snippets, 1.5 s wall-clock budget, and `catch_unwind` isolation, with unfolded output re-scored by `libminuki`.
-
-### 2.2 GitHub Moderation Behavior
-`minuki github-check` inspects `issues`, `issue_comment`, `pull_request_target`, `pull_request_review`, `pull_request_review_comment`, `discussion`, and `discussion_comment` webhook JSON payloads without checking out repository or PR code.
-- **Behavioral escalation:** combines static verdicts with GitHub `author_association` and reply latency (`High` from a non-maintainer posted `< 90 s` after the parent opened escalates to `Critical`).
-- **Safe defaults:** minimizes `Critical` and `High` comments/reviews as `SPAM`, closes and locks spam issues/PRs/discussions, and writes defanged indicators plus a ready-to-file Trust & Safety summary to the job summary. Comment deletion (`critical-action: delete`) and user/org blocking (`block-user: "true"` with `MINUKI_BLOCK_TOKEN`) are opt-in.
-- **Maintainer bypass:** `OWNER`, `MEMBER`, and `COLLABORATOR` authors are never moderated or blocked.
+### Stage 5 — Decision Engine (`decide.rs`, `lures.rs`)
+Reads only `BehaviorGraph` and structured `LureSignals` (never raw text):
+- **`Verdict::Alarm` (`Critical`):** linked untrusted fetch-to-run with obfuscation, hidden execution, security tampering, or ClickFix/FileFix framing; credential exfiltration (`ReadSecret` → `Send`); undecodable executed encoded blobs.
+- **`Verdict::Suspicious` (`High`):** unobfuscated untrusted fetch-to-run; standalone Defender/Gatekeeper tampering or credential-store read; password-protected archive lures (untrusted archive/file-host download URL + explicit password cue in the same comment).
+- **`Verdict::Uncertain` (`Medium`):** parse timeout, eval budget exceeded, input truncated, or undecodable blob without a higher finding.
+- **`Verdict::Clean` (`Info`):** allowlisted HTTPS official installers (`sh.rustup.rs`, Homebrew, `uv`, Docker, etc.) with no obfuscation or evasion flags, and ordinary commands/prose.
 
 ---
 
-## 3. Planned Surfaces
+## 2. GitHub Repo Shield (`minuki-cli`)
 
-- **Desktop Clipboard & Terminal Guard (`minuki-desktop`):** event-driven Windows (`WM_CLIPBOARDUPDATE`) and Linux (Wayland/X11) clipboard guard plus optional PowerShell (`PSReadLine`) and Bash/Zsh pre-exec hooks, running `libminuki` 100% offline with zero clipboard persistence.
-- **Sub-Second GitHub App:** lightweight webhook server reacting in `< 1 s` across repositories.
-- **Email Integration:** linking `libminuki` into desktop email phishing pipelines to flag ClickFix copy-paste lures in incoming mail.
+All GitHub API logic lives in `minuki-cli`, keeping `libminuki` strictly offline.
+
+### Actor-Substance Reputation (`reputation.rs`)
+Runs **only** when `libminuki` returns `Alarm`, `Suspicious`, or `Uncertain` AND the author is not `OWNER`/`MEMBER`/`COLLABORATOR`. Uses lightweight, `GITHUB_TOKEN`-safe REST endpoints (5 s timeout each, zero persistence):
+- `GET /users/{login}` (account age, public repos, followers)
+- `GET /users/{login}/events/public?per_page=30` (cross-repo comment bursts, foreign-thread cold replies, dormant-then-spike behavior)
+- `GET /users/{login}/repos?sort=updated&per_page=10` (dummy/zero-star fork profile)
+- `GET /search/issues?q=author:{login}+type:pr+is:merged&per_page=1` (external merged PR history)
+- Zero-cost webhook signals (`author_association`, `< 90 s` reply latency)
+
+Maps evidence to `Maintainer`, `Established`, `LowHistory`, `BotLike`, or `Unknown`, explaining every signal in the Job Summary. Any API or rate-limit error degrades safely to `Unknown` and never fails closed into blocking.
+
+### Policy Table (`policy.rs`)
+Combines `Verdict × ActorProfile` into deterministic content and block actions:
+- `Clean` is always `NoAction`.
+- `Maintainer` is never moderated or blocked.
+- `Established` accounts report to maintainers without auto-deletion or auto-blocking.
+- `Alarm` on `LowHistory`/`BotLike` minimizes or deletes comments, closes/locks spam threads, and optionally blocks (`--block-user`).
+- `Suspicious` (including password-protected archive lures) minimizes as `SPAM` for `LowHistory`/`BotLike` without auto-blocking.
+- `Uncertain` reports only for `LowHistory`/`Unknown` and minimizes for review only on `BotLike`.
 
 ---
 
-## 4. Testing, Fuzzing & Release Validation
+## 3. Verification & Release Gates
 
-- **Corpus & hardening tests:** 151-case red-team and benign corpus (enforcing strict `Info` on benign commands, 0 `High`/`Critical` FPs), WAF bypass suite, and `proptest` invariants.
-- **Performance:** Criterion benchmarks and a `< 1 ms` release latency test (`~84 µs` p99 across the full corpus).
-- **Fuzzing:** nightly `cargo-fuzz` runs up to 256 KiB inputs guaranteeing zero panics or hangs.
-- **Pre-release dataset gate (`scripts/release_validate.py`):** sweeps 21,362 real public GitHub comments from GH Archive (`0` false positives), a synthetic obfuscation + WAF matrix, and `.example`-sanitized MIT Atomic Red Team templates (`T1059.001`, `T1059.004`, `T1105`).
-- **Safety invariant:** all committed fixtures use RFC 2606 `.example` domains and zero live malware.
+- **Metamorphic variation suite (`tests/variations.rs`):** `7,909` checks across `display` (fences, HTML, emphasis, entities), `surround` (emoji/ZWJ, Persian ZWNJ, prose), `wrap` (`sudo`, `env`, `cmd /c`, `powershell -w hidden`, etc.), and `pair` (harmless commands in the same script or adjacent block) — `0` failures.
+- **Corpus, hardening, proptest & fuzz smoke:** 151-case red-team/benign corpus, 38 hardening suites, `proptest` invariants, and 2,000+ mutated fuzz inputs.
+- **Latency:** `< 1 ms` release p99 gate (`~380 µs` p99 across the full corpus).
+- **Pre-release dataset gate (`scripts/release_validate.py`):** sweeps real public GitHub comments from GH Archive (`32,833` comments across two independent slices, `0` unexplained FPs), synthetic obfuscation + WAF + PowerShell `GzipStream` + JS `execSync` cases (`25/25`), and `.example`-sanitized MIT Atomic Red Team templates (`6/6`).
