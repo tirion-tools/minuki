@@ -150,7 +150,11 @@ fn fold_styled_tokens(input: &str) -> (String, bool) {
 
         if in_token && !token.is_ascii() {
             let folded: String = token.chars().map(|c| styled_letter(c).unwrap_or(c)).collect();
-            if folded != token && (is_spoofed_keyword(&folded) || has_inner_dot(&folded)) {
+            if folded != token
+                && (is_spoofed_keyword(&folded)
+                    || has_inner_dot(&folded)
+                    || is_styled_cli_flag(token, &folded))
+            {
                 detected = true;
                 out.push_str(&folded);
                 continue;
@@ -164,7 +168,12 @@ fn fold_styled_tokens(input: &str) -> (String, bool) {
 /// The single ASCII letter or digit that `ch` is a styled form of. Excludes `ª` and `º`, which are
 /// ordinary letters in Spanish, Portuguese and Italian, and superscript digits.
 fn styled_letter(ch: char) -> Option<char> {
-    if ch.is_ascii() || matches!(ch, 'ª' | 'º' | '¹' | '²' | '³' | '\u{2070}'..='\u{2089}') {
+    if ch.is_ascii()
+        || matches!(
+            ch,
+            'ª' | 'º' | '¹' | '²' | '³' | '\u{2070}' | '\u{2074}'..='\u{2079}' | '\u{2080}'..='\u{2089}'
+        )
+    {
         return None;
     }
     let mut folded = ch.nfkc();
@@ -223,16 +232,107 @@ const SPOOFED_KEYWORDS: &[&str] = &[
     "http",
     "https",
     "mshta",
+    "msiexec",
     "cmd",
     "powershell",
     "pwsh",
     "certutil",
     "bitsadmin",
     "regsvr32",
+    "rundll32",
+    "wscript",
+    "cscript",
+    "osascript",
     "eval",
     "exec",
     "base64",
 ];
+
+/// CLI flags commonly abused with Unicode modifier/compatibility letters to evade string rules
+/// (e.g. `msiexec.exe -Q /paᶜKᵃGe ...`, `powershell -ᵉⁿᶜ ...`, `regsvr32 /ⁱ:...`).
+const SPOOFED_FLAGS: &[&str] = &[
+    "package",
+    "quiet",
+    "passive",
+    "qn",
+    "qb",
+    "qr",
+    "ec",
+    "en",
+    "enc",
+    "enco",
+    "encod",
+    "encode",
+    "encoded",
+    "encodedcommand",
+    "win",
+    "windowstyle",
+    "ep",
+    "executionpolicy",
+    "nop",
+    "noprofile",
+    "urlcache",
+    "split",
+    "transfer",
+    "download",
+];
+
+const SPOOFED_WINDOWS_SINGLE_FLAGS: &[&str] = &["i", "a", "j", "x", "q", "c", "k", "e", "w", "s", "u", "n"];
+
+fn is_styled_cli_flag(raw: &str, folded: &str) -> bool {
+    let (is_slash, raw_body, folded_body) = if let Some(rb) = raw.strip_prefix('/')
+        && let Some(fb) = folded.strip_prefix('/')
+    {
+        (true, rb, fb)
+    } else if let Some(rb) = raw.strip_prefix("--")
+        && let Some(fb) = folded.strip_prefix("--")
+    {
+        (false, rb, fb)
+    } else if let Some(rb) = raw.strip_prefix('-')
+        && let Some(fb) = folded.strip_prefix('-')
+    {
+        (false, rb, fb)
+    } else {
+        return false;
+    };
+
+    let flag_part = folded_body.split(':').next().unwrap_or(folded_body);
+    if flag_part.is_empty()
+        || !flag_part.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !flag_part.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+
+    let lower = flag_part.to_ascii_lowercase();
+    if SPOOFED_FLAGS.contains(&lower.as_str())
+        || (is_slash && SPOOFED_WINDOWS_SINGLE_FLAGS.contains(&lower.as_str()))
+    {
+        return true;
+    }
+
+    // Also catch any CLI flag where a styled Unicode letter is interleaved before an ASCII
+    // letter (e.g. `/paᶜKᵃGe`, `-qᵘiet`), which distinguishes obfuscation from trailing math
+    // superscripts/subscripts like `-xⁿ`.
+    let raw_flag = raw_body.split(':').next().unwrap_or(raw_body);
+    let mut seen_styled = false;
+    for ch in raw_flag.chars() {
+        if styled_letter(ch).is_some() {
+            seen_styled = true;
+        } else if seen_styled && ch.is_ascii_alphabetic() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_spoofed_windows_switch(mapped_lower: &str) -> bool {
+    let Some(rest) = mapped_lower.strip_prefix('/') else {
+        return false;
+    };
+    let flag_part = rest.split(':').next().unwrap_or(rest);
+    SPOOFED_FLAGS.contains(&flag_part) || SPOOFED_WINDOWS_SINGLE_FLAGS.contains(&flag_part)
+}
 
 fn is_token_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_' | ':' | '/' | '\\')
@@ -294,7 +394,8 @@ fn normalize_homoglyph_tokens(input: &str) -> (String, bool) {
                 .collect();
             let mapped_lower = mapped.to_ascii_lowercase();
             let is_mixed_script = has_ascii_alpha || !token.is_single_script();
-            let is_spoofed_keyword = SPOOFED_KEYWORDS.contains(&mapped_lower.as_str());
+            let is_spoofed_keyword = SPOOFED_KEYWORDS.contains(&mapped_lower.as_str())
+                || is_spoofed_windows_switch(&mapped_lower);
 
             if is_mixed_script || is_spoofed_keyword {
                 detected = true;
