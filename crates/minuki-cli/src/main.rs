@@ -57,6 +57,10 @@ enum Commands {
         #[arg(long = "allow-domain", value_delimiter = ',')]
         allow_domains: Vec<String>,
 
+        /// Enable Tier 2 Wasm honey-sandbox (requires building with `--features sandbox`)
+        #[arg(long)]
+        sandbox: bool,
+
         /// Compatibility no-op (AST unfolding now runs natively in libminuki on stable Rust)
         #[arg(long, hide = true)]
         no_deep: bool,
@@ -124,6 +128,10 @@ enum Commands {
         #[arg(long = "allow-domain", value_delimiter = ',')]
         allow_domains: Vec<String>,
 
+        /// Enable Tier 2 Wasm honey-sandbox (requires building with `--features sandbox`)
+        #[arg(long)]
+        sandbox: bool,
+
         /// Compatibility no-op (AST unfolding now runs natively in libminuki on stable Rust)
         #[arg(long, hide = true)]
         no_deep: bool,
@@ -189,6 +197,7 @@ fn main() -> ExitCode {
             quiet,
             fail_on,
             allow_domains,
+            sandbox,
             no_deep,
         } => {
             let text = if stdin {
@@ -219,7 +228,26 @@ fn main() -> ExitCode {
                 InspectConfig::default()
             };
             cfg.extra_allowlist = allow_domains;
-            let report = inspect_with_config(&text, &cfg);
+            #[cfg(feature = "sandbox")]
+            let report = if sandbox {
+                let (r, _) = minuki_sandbox::inspect_with_sandbox(
+                    &text,
+                    &cfg,
+                    &minuki_sandbox::SandboxConfig::default(),
+                );
+                r
+            } else {
+                inspect_with_config(&text, &cfg)
+            };
+            #[cfg(not(feature = "sandbox"))]
+            let report = {
+                if sandbox {
+                    eprintln!(
+                        "minuki: warning: --sandbox requested, but this binary was built without `--features sandbox`"
+                    );
+                }
+                inspect_with_config(&text, &cfg)
+            };
 
             if !quiet {
                 if json {
@@ -259,9 +287,16 @@ fn main() -> ExitCode {
             fail_on_detect,
             no_reputation,
             allow_domains,
+            sandbox,
             no_deep,
         } => {
             let _ = no_deep;
+            #[cfg(not(feature = "sandbox"))]
+            if sandbox {
+                eprintln!(
+                    "::warning::minuki --sandbox requested, but this binary was built without `--features sandbox`"
+                );
+            }
             for dom in &allow_domains {
                 if is_refused_allowlist_entry(dom) {
                     eprintln!(
@@ -308,6 +343,7 @@ fn main() -> ExitCode {
                 dry_run,
                 no_reputation,
                 allow_domains,
+                sandbox,
                 step_summary_path: non_empty_env("GITHUB_STEP_SUMMARY").map(PathBuf::from),
                 github_output_path: non_empty_env("GITHUB_OUTPUT").map(PathBuf::from),
             };

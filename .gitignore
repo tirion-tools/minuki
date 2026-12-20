@@ -1,5 +1,7 @@
 /target
 /fuzz/target
+/crates/minuki-wasm-sh/target
+/crates/minuki-wasm-js/target
 /fuzz/artifacts
 /fuzz/corpus
 **/*.rs.bk

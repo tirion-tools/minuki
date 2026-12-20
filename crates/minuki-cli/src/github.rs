@@ -34,6 +34,7 @@ pub struct GithubCheckOptions {
     pub dry_run: bool,
     pub no_reputation: bool,
     pub allow_domains: Vec<String>,
+    pub sandbox: bool,
     pub step_summary_path: Option<PathBuf>,
     pub github_output_path: Option<PathBuf>,
 }
@@ -153,7 +154,22 @@ pub fn run_github_check(opts: &GithubCheckOptions) -> Result<GithubCheckOutcome,
 
     let mut cfg = InspectConfig::document();
     cfg.extra_allowlist = opts.allow_domains.clone();
-    let report = inspect_with_config(&event.body, &cfg);
+    #[cfg(feature = "sandbox")]
+    let report = if opts.sandbox {
+        let (r, _) = minuki_sandbox::inspect_with_sandbox(
+            &event.body,
+            &cfg,
+            &minuki_sandbox::SandboxConfig::default(),
+        );
+        r
+    } else {
+        inspect_with_config(&event.body, &cfg)
+    };
+    #[cfg(not(feature = "sandbox"))]
+    let report = {
+        let _ = opts.sandbox;
+        inspect_with_config(&event.body, &cfg)
+    };
     let actor = assess_actor(&event, &report, opts);
     let plan = decide_moderation_plan(&event, &report, &actor, opts);
     let execution = execute_moderation_plan(&event, &plan, opts);
