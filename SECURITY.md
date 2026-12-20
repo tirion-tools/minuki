@@ -11,7 +11,7 @@ Please send synthetic or defanged examples (using RFC 2606 `.example` domains) r
 
 ## Supported Versions
 
-Security and detection fixes are released on the latest `0.1.x` tag. Older tags are not backported.
+Security and detection fixes are released on the latest `0.2.x` tag. Older tags are not backported.
 
 ## Verification
 

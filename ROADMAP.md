@@ -1,5 +1,9 @@
 # Roadmap
 
+## Shipped (`v0.2.0` Tier 2 Wasm Honey-Sandbox)
+
+- **Air-gapped Wasm honey-sandbox (`minuki-sandbox`, optional `--features sandbox` in `minuki-cli`, zero Wasm in `libminuki`):** pure-Rust `wasmi` interpreter (`#![forbid(unsafe_code)]`, zero JIT, zero host network/FS, fuel + linear memory + host-heap caps, per-invocation nonced taint tracking) with source-built `wasm32-wasip1` POSIX honey-shell (`brush-parser`, 309 KB) and ES2024 JS honey-VM (`boa_engine`, 2.8 MB). Validated across `61,353` real GitHub comments with `0` new High/Critical false positives and `max_comment_ms = 226 ms`.
+
 ## Shipped (`v0.1.0` Behavior Engine Reboot)
 
 - **5-stage `tree-sitter` + Effect/Dataflow IR engine (`libminuki`):** `#![forbid(unsafe_code)]`, 100% stable Rust, zero network calls, CommonMark (`pulldown-cmark`) + HTML5 (`html5gum`) + ASCII-scoped Unicode Display stage, `tree-sitter` Bash/PowerShell/JavaScript (opt-out `js` feature) + pure-Rust `cmd.exe` parsing, bounded AST static evaluation with pure-Rust `flate2` `GzipStream`/`DeflateStream` decompression, linked `BehaviorGraph` IR, `Verdict::{Clean, Uncertain, Suspicious, Alarm}`, and password-protected archive lure detection.
@@ -10,9 +14,6 @@
 - **Continuous verification:** `8,200`-case metamorphic variation suite (`0` failures), `proptest` invariants, `< 1 ms` release latency gate, nightly `cargo-fuzz`, daily upstream threat watch (`SigmaHQ`, `LOLBAS`, `LOOBins`, `GTFOBins`, `OWASP CRS 932`, `Unit 42`, `Threatray`), and pre-release validation against GH Archive slices + sanitized MIT Atomic Red Team templates.
 
 ## Planned
-
-### Optional Tier 2: Wasm Honey-Sandbox (Behind `Verdict::Uncertain`)
-- Deterministic, zero-network Wasmtime honey-emulator for the rare `< 0.1%` of flagged snippets that exceed static evaluation bounds (`Verdict::Uncertain`), logging attempted `Fetch`/`Write`/`Run` calls against mocked filesystem and network shims with a 50 ms fuel limit.
 
 ### Desktop Clipboard & Terminal Guard (`minuki-desktop`)
 - Event-driven Windows tray utility (`AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`): 100% offline, auto-quarantine + plain-language alert on `Alarm` payloads.
