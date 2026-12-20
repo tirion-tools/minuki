@@ -1369,6 +1369,11 @@ mod tests {
         let apply_unit = render_systemd_update_service("/home/u/.local/bin/minuki", UpdaterMode::Apply);
         assert!(apply_unit.contains("ReadWritePaths=-%h/.local/bin -%h/.cache/minuki"));
         assert!(apply_unit.contains("UnsetEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY"));
+
+        let timer_unit = render_systemd_update_timer();
+        assert!(timer_unit.contains("OnCalendar=weekly"));
+        assert!(timer_unit.contains("RandomizedDelaySec=6h"));
+        assert!(timer_unit.contains("Persistent=true"));
     }
 
     #[test]
