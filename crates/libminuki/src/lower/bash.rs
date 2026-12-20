@@ -492,12 +492,24 @@ fn lower_redirected_statement(
             graph,
         );
         if let (Some(vid), Some(redir)) = (out_val, redirect_out.as_deref())
-            && let Some(path) = crate::ir::NormalizedPath::parse(redir)
+            && let Some(path) = env.parse_path(redir)
         {
-            graph.add_effect(
-                EffectKind::Write { input: vid, path },
-                inherited_obf.to_vec(),
-            );
+            if !graph.has_write_for(vid, &path) {
+                graph.add_effect(
+                    EffectKind::Write {
+                        input: vid,
+                        path: path.clone(),
+                    },
+                    inherited_obf.to_vec(),
+                );
+            }
+            if let Some(ref txt) = out_text
+                && !txt.trim().is_empty()
+                && env.written_texts.len() < crate::lower::MAX_ENV_VARS
+            {
+                env.written_texts
+                    .insert(path.full.clone(), (txt.clone(), inherited_obf.to_vec()));
+            }
         }
         return (out_val, out_text);
     }

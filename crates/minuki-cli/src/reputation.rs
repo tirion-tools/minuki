@@ -97,11 +97,13 @@ pub fn assess_actor(
         };
     }
 
-    // Skip network calls in dry-run, when `--no-reputation` is set, or when no token is provided.
+    // Skip network calls when `--no-reputation` is set or no token is provided.
+    // MR-08: `--dry-run` DOES perform read-only reputation lookups so dry-run reports reflect the
+    // real moderation plan (only mutating delete/minimize/block calls are suppressed by dry-run).
     let Some(token) = opts
         .token
         .as_deref()
-        .filter(|_| !opts.dry_run && !opts.no_reputation)
+        .filter(|_| !opts.no_reputation)
     else {
         let profile = if rapid_reply && untrusted {
             ActorProfile::BotLike
@@ -202,7 +204,14 @@ pub fn assess_actor(
                 if now_secs - ts > 86_400 {
                     events_older_than_24h += 1;
                 }
-                if ev_type == "IssueCommentEvent" && (now_secs - ts).abs() <= BURST_WINDOW_SECS {
+                if matches!(
+                    ev_type,
+                    "IssueCommentEvent"
+                        | "IssuesEvent"
+                        | "PullRequestReviewCommentEvent"
+                        | "PullRequestReviewEvent"
+                ) && (now_secs - ts).abs() <= BURST_WINDOW_SECS
+                {
                     recent_comment_count += 1;
                     if !ev_repo.is_empty() {
                         recent_comment_repos.insert(ev_repo);
@@ -268,17 +277,21 @@ pub fn assess_actor(
         }
     }
 
-    // 4. `GET /search/issues?q=author:{login}+type:pr+is:merged&per_page=1`
-    let search_url = format!("{base}/search/issues?q=author:{login}+type:pr+is:merged&per_page=1");
+    // 4. `GET /search/issues?q=author:{login}+-user:{login}+type:pr+is:merged&per_page=1`
+    // MR-07: Exclude `-user:{login}` so self-merged PRs on the author's own dummy repos never
+    // count toward `Established` standing!
+    let search_url = format!(
+        "{base}/search/issues?q=author:{login}+-user:{login}+type:pr+is:merged&per_page=1"
+    );
     let merged_prs_count = fetch_github_json(&agent, &search_url, token)
         .ok()
         .and_then(|v| v["total_count"].as_u64());
 
     if let Some(count) = merged_prs_count {
         if count == 0 {
-            signals.push("Zero merged pull requests across public GitHub repositories.".into());
+            signals.push("Zero merged pull requests in other users' public repositories.".into());
         } else {
-            signals.push(format!("{count} merged pull request(s) across public GitHub."));
+            signals.push(format!("{count} merged pull request(s) in external public repositories."));
         }
     }
 
@@ -291,8 +304,10 @@ pub fn assess_actor(
         ));
     }
 
+    // MR-11: Use `zero_merged` (`== Some(0)`), never `unwrap_or(0)`, so a failed search request
+    // does not count against the account.
     let profile = if cross_repo_burst
-        || (rapid_reply && untrusted && merged_prs_count.unwrap_or(0) == 0)
+        || (rapid_reply && untrusted && zero_merged)
         || (dormant_then_spike && zero_merged && untrusted)
         || (new_account && zero_merged && followers == 0 && untrusted)
     {

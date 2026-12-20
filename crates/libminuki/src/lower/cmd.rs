@@ -9,6 +9,9 @@ pub(crate) fn lower_cmd_script(
     env: &mut EvalEnv,
     graph: &mut BehaviorGraph,
 ) {
+    if script.budget_exceeded {
+        graph.record_uncertainty(crate::types::Uncertainty::EvalBudgetExceeded);
+    }
     let mut pipe_val = None;
     let mut pipe_text = None;
 
