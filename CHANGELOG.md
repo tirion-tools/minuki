@@ -2,6 +2,10 @@
 
 All notable changes to Minuki are documented here.
 
+## v0.4.1 — Rustls Provider Initialization Fix for `minuki update`
+
+- Fixed `minuki update` HTTPS client initialization to install `rustls::crypto::ring::default_provider()` before opening TLS connections (preventing panic when `ureq` runs with `rustls-no-provider`), with regression test `hardened_agent_installs_rustls_ring_crypto_provider`.
+
 ## v0.4.0 — Sandboxed Signed Updater, Ubuntu `.deb`, & Windows Installer
 
 Adds cryptographically signed updates and native Ubuntu/Windows installers while keeping `minuki-guard` strictly offline (`PrivateNetwork=yes`):

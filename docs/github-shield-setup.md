@@ -37,7 +37,7 @@ If your repository documents an official installer hosted on your own domain or 
 
 ```yaml
 - name: Inspect and neutralize ClickFix / malware replies
-  uses: tirion-tools/minuki@v0.4.0
+  uses: tirion-tools/minuki@v0.4.1
   with:
     github-token: ${{ secrets.GITHUB_TOKEN }}
     allow-domains: |

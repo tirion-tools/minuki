@@ -410,6 +410,8 @@ fn validate_repo_slug(repo: &str) -> Result<(&str, &str), String> {
 }
 
 fn build_hardened_agent() -> ureq::Agent {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(60)))
@@ -1382,6 +1384,15 @@ mod tests {
             let raw = BASE64.decode(pk_b64).expect("embedded pubkey must decode");
             assert_eq!(raw.len(), 32, "embedded pubkey {id} must be 32 bytes");
         }
+    }
+
+    #[test]
+    fn hardened_agent_installs_rustls_ring_crypto_provider() {
+        let _agent = build_hardened_agent();
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "rustls default CryptoProvider must be installed before HTTPS calls"
+        );
     }
 
     #[test]
