@@ -305,6 +305,7 @@ mod tests {
         assert_eq!(removed, orig, "uninstall must restore exact original file");
     }
 
+    #[cfg(unix)]
     #[test]
     fn bash_and_zsh_hook_scripts_are_syntactically_valid() {
         let bash_script = render_hook_script(HookShell::Bash, "minuki");
