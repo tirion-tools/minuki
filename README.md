@@ -65,7 +65,7 @@ jobs:
       (github.event_name == 'issues' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     steps:
       - name: Inspect and neutralize ClickFix / malware replies
-        uses: tirion-tools/minuki@v0.4.0
+        uses: tirion-tools/minuki@v0.4.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           dry-run: "true"
@@ -87,7 +87,7 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 | `dry-run` | `"false"` | Report planned actions in the job summary without calling moderation APIs. |
 | `allow-domains` | `""` | Comma- or newline-separated HTTPS addresses for your project's own installer scripts: a domain you own (`mytool.dev`) or a scoped repository path (`raw.githubusercontent.com/acme/tool`, `github.com/acme/tool/releases`). Shared hosts without a path are ignored, as are commit hashes, pull request refs, comment attachments, and HTTP URLs. |
 | `sandbox` | `"true"` | Enable the Tier 2 air-gapped Wasm honey-sandbox (`wasmi` POSIX shell + Boa JS VM) for unresolved dynamic obfuscation (`"false"` runs Tier 1 static analysis only). |
-| `version` | `v0.4.0` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
+| `version` | `v0.4.1` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
 
 ## Outputs
 
@@ -136,7 +136,7 @@ Prebuilt installers and binaries — **Ubuntu `.deb`** (`minuki_<version>_amd64.
 
 ```bash
 # Ubuntu / Debian (.deb)
-sudo apt install ./minuki_0.4.0_amd64.deb
+sudo apt install ./minuki_0.4.1_amd64.deb
 systemctl --user enable --now minuki-guard.service minuki-update.timer
 minuki install-hooks --bin /usr/bin/minuki
 
