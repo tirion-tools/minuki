@@ -21,6 +21,7 @@ pub(crate) struct CmdCommand {
 pub(crate) struct CmdScript {
     pub commands: Vec<CmdCommand>,
     pub obfuscations: Vec<ObfuscationKind>,
+    pub budget_exceeded: bool,
 }
 
 /// Parse a Windows `cmd.exe` command line or batch snippet into structured commands with
@@ -60,8 +61,12 @@ pub(crate) fn parse_cmd(input: &str) -> CmdScript {
                 .trim_matches('"');
             if let Some((k, v)) = rest.split_once('=') {
                 let key = k.trim().to_ascii_lowercase();
-                if !key.is_empty() && key.len() <= 64 && v.len() <= 2048 && env.len() < 64 {
-                    env.insert(key, v.to_string());
+                if !key.is_empty() && key.len() <= 64 {
+                    if v.len() <= 2048 && (env.len() < 64 || env.contains_key(&key)) {
+                        env.insert(key, v.to_string());
+                    } else {
+                        script.budget_exceeded = true;
+                    }
                 }
             }
         }

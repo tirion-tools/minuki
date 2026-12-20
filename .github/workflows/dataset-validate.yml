@@ -22,9 +22,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: nightly
-      - name: Build release minuki-action binary (with minusone)
-        run: cargo +nightly build --release -p minuki-cli --features minusone
+          toolchain: stable
+      - name: Build release minuki binary
+        run: cargo build --release -p minuki-cli
       - name: Run GH Archive good-data + workstation-safe bad-data validation
         env:
           GH_SLICE: ${{ inputs.gh_slice || '2025-01-15-15' }}

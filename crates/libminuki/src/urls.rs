@@ -185,26 +185,42 @@ fn extract_bare_download_targets(
             }
             // Skip flags; flags that take a non-URL argument skip the following token
             if cand.starts_with('-') || cand.starts_with('/') {
-                if matches!(
-                    cand_lower.as_str(),
-                    "-o" | "--output"
-                        | "-h"
-                        | "--header"
-                        | "-a"
-                        | "--user-agent"
-                        | "--proto"
-                        | "-u"
-                        | "--user"
-                        | "-x"
-                        | "--request"
-                        | "-d"
-                        | "--data"
-                        | "-outfile"
-                        | "-method"
-                        | "-type"
-                        | "-q"
-                        | "-querytype"
-                ) {
+                let is_combined_curl_o = matches!(tok_lower.as_str(), "curl" | "curl.exe")
+                    && cand.starts_with('-')
+                    && !cand.starts_with("--")
+                    && cand.ends_with('o')
+                    && cand.len() > 2
+                    && cand[1..].bytes().all(|b| b.is_ascii_alphabetic());
+                let is_combined_wget_o = matches!(tok_lower.as_str(), "wget" | "wget.exe")
+                    && cand.starts_with('-')
+                    && !cand.starts_with("--")
+                    && cand.ends_with('O')
+                    && cand.len() >= 2
+                    && cand[1..].bytes().all(|b| b.is_ascii_alphabetic());
+                if is_combined_curl_o
+                    || is_combined_wget_o
+                    || matches!(
+                        cand_lower.as_str(),
+                        "-o" | "--output"
+                            | "--output-document"
+                            | "-h"
+                            | "--header"
+                            | "-a"
+                            | "--user-agent"
+                            | "--proto"
+                            | "-u"
+                            | "--user"
+                            | "-x"
+                            | "--request"
+                            | "-d"
+                            | "--data"
+                            | "-outfile"
+                            | "-method"
+                            | "-type"
+                            | "-q"
+                            | "-querytype"
+                    )
+                {
                     skip_next = true;
                 }
                 continue;

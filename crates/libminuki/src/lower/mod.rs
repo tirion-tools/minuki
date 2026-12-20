@@ -74,12 +74,69 @@ pub(crate) struct EvalEnv {
     pub fd_values: HashMap<u8, ValueId>,
     /// Obfuscation context inherited from an outer decoded/unwrapped layer (e.g. `base64 -d | sh`, `-enc`).
     pub inherited_obf: Vec<ObfuscationKind>,
+    /// Piped stdin inherited by an inner command wrapped in `sh -c sh` / `bash -c 'bash -s'`.
+    pub inherited_stdin: Option<(ValueId, Option<String>)>,
+    /// Current working directory tracked across `cd` / `Set-Location` / `pushd`.
+    pub cwd: Option<String>,
+    /// True once any `cd` / `pushd` / `popd` / `Set-Location` has been seen in the script.
+    pub saw_cd: bool,
+    /// Decoded literal payload text written to a local file (`echo <b64> | base64 -d > a; sh a`),
+    /// keyed by `path.full`.
+    pub written_texts: HashMap<String, (String, Vec<ObfuscationKind>)>,
     pub steps: usize,
     pub depth: usize,
     pub ast_depth: usize,
 }
 
 impl EvalEnv {
+    pub(crate) fn parse_path(&self, raw: &str) -> Option<NormalizedPath> {
+        NormalizedPath::parse_with_cwd(raw, self.cwd.as_deref(), self.saw_cd)
+    }
+
+    pub(crate) fn apply_cd(&mut self, target: Option<&str>) {
+        self.saw_cd = true;
+        let Some(raw) = target else {
+            self.cwd = None;
+            return;
+        };
+        let t = raw
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if t.is_empty() || t == "-" || t.starts_with(['~', '$', '%']) {
+            self.cwd = None;
+            return;
+        }
+        let is_abs = t.starts_with('/')
+            || (t.len() >= 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':');
+        let combined = if is_abs {
+            t
+        } else if let Some(ref cur) = self.cwd {
+            format!("{}/{}", cur.trim_end_matches('/'), t)
+        } else {
+            self.cwd = None;
+            return;
+        };
+        let mut segs: Vec<&str> = Vec::new();
+        for seg in combined.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                segs.pop();
+            } else {
+                segs.push(seg);
+            }
+        }
+        if combined.starts_with('/') {
+            self.cwd = Some(format!("/{}", segs.join("/")));
+        } else if !segs.is_empty() {
+            self.cwd = Some(segs.join("/"));
+        } else {
+            self.cwd = None;
+        }
+    }
     pub(crate) fn tick(&mut self, graph: &mut BehaviorGraph) -> bool {
         self.steps += 1;
         if self.steps > MAX_EVAL_STEPS {
@@ -302,16 +359,44 @@ pub(crate) struct SimpleCmd {
 /// Returns `(Option<ValueId>, Option<String>)` = output value ID + known literal output text
 /// to pass down a pipeline (`|`), command substitution (`$(...)`), or variable assignment.
 pub(crate) fn lower_simple_command(
-    cmd: SimpleCmd,
+    mut cmd: SimpleCmd,
     env: &mut EvalEnv,
     graph: &mut BehaviorGraph,
 ) -> (Option<ValueId>, Option<String>) {
     if !env.tick(graph) || !env.enter_ast(graph) {
         return (None, None);
     }
-    let res = lower_simple_command_inner(cmd, env, graph);
+    // Inherit outer piped stdin when lowered inside `sh -c sh` / `bash -c 'bash -s'`.
+    if cmd.stdin_val.is_none()
+        && let Some((vid, txt)) = env.inherited_stdin.take()
+    {
+        cmd.stdin_val = Some(vid);
+        if cmd.stdin_text.is_none() {
+            cmd.stdin_text = txt;
+        }
+    }
+    let redirect_out = cmd.redirect_out.clone();
+    let cmd_obf = cmd.obfuscations.clone();
+    let (out_val, out_text) = lower_simple_command_inner(cmd, env, graph);
+    // MR-25: Handle output redirection (`> a`, `>> a`) uniformly in one place whenever ANY
+    // command (`cat`, `gunzip`, `rev`, `xxd`, `base64 -d`, `tr`, `sed`, `curl`, etc.) returns
+    // a tracked `ValueId`, so early returns can never drop the file-write link.
+    if let (Some(vid), Some(redir)) = (out_val, redirect_out.as_deref())
+        && let Some(path) = env.parse_path(redir)
+    {
+        if !graph.has_write_for(vid, &path) {
+            graph.add_effect(EffectKind::Write { input: vid, path: path.clone() }, cmd_obf.clone());
+        }
+        if let Some(ref txt) = out_text
+            && !txt.trim().is_empty()
+            && env.written_texts.len() < MAX_ENV_VARS
+        {
+            env.written_texts
+                .insert(path.full.clone(), (txt.clone(), cmd_obf));
+        }
+    }
     env.leave_ast();
-    res
+    (out_val, out_text)
 }
 
 fn lower_simple_command_inner(
@@ -393,8 +478,19 @@ fn lower_simple_command_inner(
         }
     }
 
-    // Handle `cat <&3` reading from a tracked file descriptor, OR `cat x.sh | bash` / `type x.sh | sh`
-    // reading a previously downloaded file into a pipe!
+    // Track `cd` / `pushd` / `popd` / `Set-Location` so relative paths resolve cleanly (MR-23)
+    if matches!(base.as_str(), "cd" | "pushd" | "set-location" | "sl" | "chdir") {
+        let dir_arg = arg_strs.iter().copied().find(|a| !a.starts_with('-'));
+        env.apply_cd(dir_arg);
+        return (None, None);
+    }
+    if base == "popd" {
+        env.apply_cd(None);
+        return (None, None);
+    }
+
+    // Handle `cat <&3` reading from a tracked file descriptor, OR `cat x.sh | bash` / `cat x.sh > y.sh`
+    // reading a previously downloaded file into a pipe or another file!
     if matches!(base.as_str(), "cat" | "type" | "get-content" | "gc") {
         if let Some(ref rin) = cmd.redirect_in
             && let Some(fd) = parse_fd_ref(rin)
@@ -402,10 +498,10 @@ fn lower_simple_command_inner(
         {
             return (Some(fd_val), None);
         }
-        if cmd.piped_out {
+        if cmd.piped_out || cmd.redirect_out.is_some() {
             for a in &arg_strs {
                 if !a.starts_with('-')
-                    && let Some(path) = NormalizedPath::parse(a)
+                    && let Some(path) = env.parse_path(a)
                     && let Some(written_val) = graph.effects.iter().rev().find_map(|e| match &e.kind {
                         EffectKind::Write { input, path: wp } if wp.matches(&path) => Some(*input),
                         _ => None,
@@ -423,7 +519,7 @@ fn lower_simple_command_inner(
         if let Some(in_val) = cmd.stdin_val {
             for a in &arg_strs {
                 if !a.starts_with('-')
-                    && let Some(p) = NormalizedPath::parse(a)
+                    && let Some(p) = env.parse_path(a)
                 {
                     graph.add_effect(EffectKind::Write { input: in_val, path: p }, obf.clone());
                 }
@@ -434,25 +530,48 @@ fn lower_simple_command_inner(
     }
 
     // Handle `base64 -d`, `xxd -r -p`, `rev`, `gunzip` / `gzip -d` decoders
-    if let Some(decoded_out) = try_lower_decoder(&base, &arg_strs, &cmd, &obf, graph) {
+    if let Some(decoded_out) = try_lower_decoder(&base, &arg_strs, &cmd, &obf, env, graph) {
         return decoded_out;
     }
 
-    // Handle `mv q x.sh` / `cp q x.sh` / `Move-Item` propagating a written file's dataflow!
+    // Handle `mv` / `cp` / `ln` / `install` / `Move-Item` propagating a written file's dataflow!
     if matches!(
         base.as_str(),
-        "mv" | "cp" | "move" | "copy" | "ren" | "rename" | "move-item" | "copy-item" | "rename-item"
-            | "mi" | "cpi" | "rni"
+        "mv" | "cp" | "ln" | "install" | "move" | "copy" | "ren" | "rename" | "move-item"
+            | "copy-item" | "rename-item" | "mi" | "cpi" | "rni"
     ) {
-        let pos_args: Vec<&str> = arg_strs
-            .iter()
-            .copied()
-            .filter(|a| !a.starts_with('-') && !a.starts_with('/'))
-            .collect();
+        let mut pos_args: Vec<&str> = Vec::new();
+        let mut ai = 0usize;
+        while ai < arg_strs.len() {
+            let a = arg_strs[ai];
+            if a == "--" {
+                pos_args.extend_from_slice(&arg_strs[ai + 1..]);
+                break;
+            }
+            if a.starts_with('-') {
+                // Flags taking an argument (e.g. `install -m 755 src dst`, `cp -t dir src`)
+                if matches!(a, "-m" | "-o" | "-g" | "-S" | "-t" | "--mode" | "--owner" | "--group") {
+                    ai += 2;
+                    continue;
+                }
+                ai += 1;
+                continue;
+            }
+            // Skip Windows `/Y`, `/F` flags on cmd file tools, while keeping Unix `/tmp/...` paths!
+            if matches!(base.as_str(), "move" | "copy" | "ren" | "rename")
+                && a.starts_with('/')
+                && a.len() <= 3
+            {
+                ai += 1;
+                continue;
+            }
+            pos_args.push(a);
+            ai += 1;
+        }
         if pos_args.len() >= 2
             && let (Some(src_p), Some(dst_p)) = (
-                NormalizedPath::parse(pos_args[0]),
-                NormalizedPath::parse(pos_args[pos_args.len() - 1]),
+                env.parse_path(pos_args[0]),
+                env.parse_path(pos_args[pos_args.len() - 1]),
             )
             && let Some(written_val) = graph.effects.iter().rev().find_map(|e| match &e.kind {
                 EffectKind::Write { input, path: wp } if wp.matches(&src_p) => Some(*input),
@@ -532,7 +651,7 @@ fn lower_simple_command_inner(
         if !g_obf.contains(&ObfuscationKind::GlobbedBinary) {
             g_obf.push(ObfuscationKind::GlobbedBinary);
         }
-        return emit_fetch_and_optional_write("globbed downloader", &arg_strs, &urls, &cmd.redirect_out, g_obf, graph);
+        return emit_fetch_and_optional_write("globbed downloader", &arg_strs, &urls, &cmd.redirect_out, g_obf, env, graph);
     }
     if glob_exec {
         let mut g_obf = obf.clone();
@@ -574,19 +693,19 @@ fn lower_simple_command_inner(
                 obf.clone(),
             );
         }
-        return emit_fetch_and_optional_write(&base, &arg_strs, &urls, &cmd.redirect_out, obf, graph);
+        return emit_fetch_and_optional_write(&base, &arg_strs, &urls, &cmd.redirect_out, obf, env, graph);
     }
 
     // `certutil -urlcache ... <url> <out>` / `bitsadmin /transfer ... <url> <out>`
     if base == "certutil"
         && (joined_lower.contains("urlcache") || !urls.is_empty())
     {
-        return emit_certutil_or_bitsadmin_fetch(&base, &arg_strs, &urls, obf, graph);
+        return emit_certutil_or_bitsadmin_fetch(&base, &arg_strs, &urls, obf, env, graph);
     }
     if base == "bitsadmin"
         && (joined_lower.contains("transfer") || !urls.is_empty())
     {
-        return emit_certutil_or_bitsadmin_fetch(&base, &arg_strs, &urls, obf, graph);
+        return emit_certutil_or_bitsadmin_fetch(&base, &arg_strs, &urls, obf, env, graph);
     }
 
     // CrashFix `finger user@host`
@@ -715,7 +834,14 @@ fn lower_simple_command_inner(
         );
         return (None, None);
     }
-    if let Some(path) = NormalizedPath::parse(&raw_tokens[0])
+    // A bare command name without `/` or `\` (`x`) is a `$PATH` lookup (e.g. `/usr/local/bin/x`),
+    // NOT relative to `cwd`; paths with `/` or `\` (`./x`, `sub/x`, `/tmp/x`) resolve via `cwd`.
+    let direct_path = if raw_tokens[0].contains(['/', '\\']) {
+        env.parse_path(&raw_tokens[0])
+    } else {
+        NormalizedPath::parse(&raw_tokens[0])
+    };
+    if let Some(path) = direct_path
         && (looks_like_direct_file_run(&raw_tokens[0]) || graph.has_written_path(&path))
     {
         graph.add_effect(
@@ -747,13 +873,8 @@ fn lower_simple_command_inner(
     //    any intermediate non-sink command receiving a tracked stdin value and writing to stdout
     //    or a redirected file preserves the dataflow link!
     if let Some(in_val) = cmd.stdin_val {
-        if let Some(ref redir) = cmd.redirect_out
-            && let Some(path) = NormalizedPath::parse(redir)
-        {
-            graph.add_effect(EffectKind::Write { input: in_val, path }, obf);
-        }
-        if cmd.piped_out {
-            return (Some(in_val), None);
+        if cmd.piped_out || cmd.redirect_out.is_some() {
+            return (Some(in_val), cmd.stdin_text);
         }
     }
 
@@ -959,7 +1080,12 @@ fn try_peel_wrapper(
             for o in obf {
                 graph.record_obfuscation(*o);
             }
+            let prev_stdin = env.inherited_stdin.take();
+            if let Some(iv) = cmd.stdin_val {
+                env.inherited_stdin = Some((iv, cmd.stdin_text.clone()));
+            }
             lower_text_auto(inner_cmd, env, graph);
+            env.inherited_stdin = prev_stdin;
             return Some((None, None));
         }
         return None;
@@ -987,7 +1113,14 @@ fn try_peel_wrapper(
                     for o in obf {
                         graph.record_obfuscation(*o);
                     }
+                    // MR-26: Propagate piped stdin into inner command (`curl ... | sh -c sh`,
+                    // `curl ... | bash -c 'bash -s'`).
+                    let prev_stdin = env.inherited_stdin.take();
+                    if let Some(iv) = cmd.stdin_val {
+                        env.inherited_stdin = Some((iv, cmd.stdin_text.clone()));
+                    }
                     lower_text_auto(inner_cmd, env, graph);
+                    env.inherited_stdin = prev_stdin;
                     return Some((None, None));
                 }
             }
@@ -1466,6 +1599,7 @@ fn emit_fetch_and_optional_write(
     urls: &[crate::types::ExtractedUrl],
     redirect_out: &Option<String>,
     obf: Vec<ObfuscationKind>,
+    env: &EvalEnv,
     graph: &mut BehaviorGraph,
 ) -> (Option<ValueId>, Option<String>) {
     let vid = graph.alloc_value();
@@ -1488,9 +1622,9 @@ fn emit_fetch_and_optional_write(
             },
             obf.clone(),
         );
-        let mut write_targets = extract_download_write_paths(tool, args, urls);
+        let mut write_targets = extract_download_write_paths(tool, args, urls, env);
         if let Some(redir) = redirect_out
-            && let Some(p) = NormalizedPath::parse(redir)
+            && let Some(p) = env.parse_path(redir)
             && !write_targets.contains(&p)
         {
             write_targets.push(p);
@@ -1531,9 +1665,9 @@ fn emit_fetch_and_optional_write(
     }
 
     // Track explicit output file targets (`-o`, `--output`, `-O`, `-OutFile`, `> file`)
-    let mut write_targets = extract_download_write_paths(tool, args, urls);
+    let mut write_targets = extract_download_write_paths(tool, args, urls, env);
     if let Some(redir) = redirect_out
-        && let Some(p) = NormalizedPath::parse(redir)
+        && let Some(p) = env.parse_path(redir)
         && !write_targets.contains(&p)
     {
         write_targets.push(p);
@@ -1550,6 +1684,7 @@ fn emit_certutil_or_bitsadmin_fetch(
     args: &[&str],
     urls: &[crate::types::ExtractedUrl],
     obf: Vec<ObfuscationKind>,
+    env: &EvalEnv,
     graph: &mut BehaviorGraph,
 ) -> (Option<ValueId>, Option<String>) {
     let vid = graph.alloc_value();
@@ -1571,7 +1706,7 @@ fn emit_certutil_or_bitsadmin_fetch(
             && !a.eq_ignore_ascii_case("urlcache")
             && !a.eq_ignore_ascii_case("split")
             && !a.eq_ignore_ascii_case("transfer")
-    }) && let Some(path) = NormalizedPath::parse(last)
+    }) && let Some(path) = env.parse_path(last)
     {
         graph.add_effect(EffectKind::Write { input: vid, path }, obf);
     }
@@ -1582,6 +1717,7 @@ fn extract_download_write_paths(
     tool: &str,
     args: &[&str],
     urls: &[crate::types::ExtractedUrl],
+    env: &EvalEnv,
 ) -> Vec<NormalizedPath> {
     let mut paths = Vec::new();
     let mut i = 0usize;
@@ -1594,7 +1730,7 @@ fn extract_download_write_paths(
             || (tool == "wget" && (a == "-O" || al == "--output-document"))
         {
             if let Some(next) = args.get(i + 1)
-                && let Some(p) = NormalizedPath::parse(next)
+                && let Some(p) = env.parse_path(next)
             {
                 paths.push(p);
             }
@@ -1606,7 +1742,7 @@ fn extract_download_write_paths(
             .or_else(|| a.strip_prefix("--output-document="))
             .or_else(|| a.strip_prefix("-o").filter(|v| !v.is_empty() && !v.starts_with('-')))
         {
-            if let Some(p) = NormalizedPath::parse(val) {
+            if let Some(p) = env.parse_path(val) {
                 paths.push(p);
             }
             i += 1;
@@ -1621,7 +1757,7 @@ fn extract_download_write_paths(
             && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
         {
             if let Some(next) = args.get(i + 1)
-                && let Some(p) = NormalizedPath::parse(next)
+                && let Some(p) = env.parse_path(next)
             {
                 paths.push(p);
             }
@@ -1631,7 +1767,7 @@ fn extract_download_write_paths(
         // Glued output redirection (`http://drop.example/d/x.sh>x.sh`)
         if let Some((_, target)) = a.split_once('>') {
             let clean = target.trim_start_matches('>');
-            if let Some(p) = NormalizedPath::parse(clean) {
+            if let Some(p) = env.parse_path(clean) {
                 paths.push(p);
             }
         }
@@ -1655,7 +1791,7 @@ fn extract_download_write_paths(
                 .next()
                 .and_then(|s| s.rsplit('/').next())
                 .filter(|s| !s.is_empty() && *s != u.host)
-                && let Some(p) = NormalizedPath::parse(file_part)
+                && let Some(p) = env.parse_path(file_part)
             {
                 paths.push(p);
             }
@@ -1669,6 +1805,7 @@ fn try_lower_decoder(
     args: &[&str],
     cmd: &SimpleCmd,
     obf: &[ObfuscationKind],
+    _env: &EvalEnv,
     graph: &mut BehaviorGraph,
 ) -> Option<(Option<ValueId>, Option<String>)> {
     let is_b64_decode = base == "base64"
@@ -1947,7 +2084,7 @@ fn emit_interpreter_run(
         // Not executing stdin as code: if output is redirected or piped onward (e.g. `curl u | perl -pe ... | sh`),
         // propagate taint AND still check Step 5 below in case the local script file itself was downloaded!
         if let Some(redir) = redirect_out
-            && let Some(path) = NormalizedPath::parse(redir)
+            && let Some(path) = env.parse_path(redir)
         {
             graph.add_effect(EffectKind::Write { input: in_val, path }, obf.clone());
         }
@@ -2005,7 +2142,7 @@ fn emit_interpreter_run(
     // 4. Stdin file redirection (`bash < x.sh`)
     if let Some(rin) = redirect_in
         && !rin.starts_with("<&")
-        && let Some(path) = NormalizedPath::parse(rin)
+        && let Some(path) = env.parse_path(rin)
     {
         graph.add_effect(
             EffectKind::Run {
@@ -2026,7 +2163,29 @@ fn emit_interpreter_run(
         if interp == "open" && is_non_exec_document_ext(a) {
             continue;
         }
-        if let Some(path) = NormalizedPath::parse(a) {
+        if let Some(path) = env.parse_path(a) {
+            if let Some((decoded, dec_obf)) = env
+                .written_texts
+                .get(&path.full)
+                .or_else(|| {
+                    env.written_texts
+                        .iter()
+                        .find(|(k, _)| {
+                            NormalizedPath::parse(k).is_some_and(|kp| kp.matches(&path))
+                        })
+                        .map(|(_, v)| v)
+                })
+                .cloned()
+            {
+                let prev_obf = env.inherited_obf.clone();
+                for o in obf.iter().chain(dec_obf.iter()) {
+                    if !env.inherited_obf.contains(o) {
+                        env.inherited_obf.push(*o);
+                    }
+                }
+                lower_text_auto(&decoded, env, graph);
+                env.inherited_obf = prev_obf;
+            }
             graph.add_effect(
                 EffectKind::Run {
                     target: ExecTarget::Path(path),
@@ -2079,11 +2238,34 @@ fn has_extra_unallowlisted_operand(tool: &str, args: &[&str]) -> bool {
                 i += 1;
                 continue;
             }
+            // MR-27: Combined short curl flags ending in `o` (e.g. `-so r.sh`, `-sSfo rustup.sh`)
+            // consume the next token as the output filename, not an extra URL operand.
+            if tool == "curl"
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a.ends_with('o')
+                && a.len() > 2
+                && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                i += 2;
+                continue;
+            }
+            // Combined short wget flags ending in `O` (e.g. `-qO r.sh`) consume the next token.
+            if tool == "wget"
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a.ends_with('O')
+                && a.len() > 2
+                && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                i += 2;
+                continue;
+            }
             // Flags taking a value argument
             if matches!(
                 al.as_str(),
                 "-o" | "--output"
-                    | "-O"
+                    | "--output-document"
                     | "--proto"
                     | "--tlsv1.2"
                     | "-h"
@@ -2108,8 +2290,9 @@ fn has_extra_unallowlisted_operand(tool: &str, args: &[&str]) -> bool {
                     | "-out"
             ) && !al.contains('=')
             {
-                // `--tlsv1.2` does NOT take a following argument
-                if al != "--tlsv1.2" {
+                // `--tlsv1.2` does NOT take a following argument; `curl -O` takes no filename arg,
+                // whereas `wget -O <file>` DOES take a filename arg.
+                if al != "--tlsv1.2" && !(tool == "curl" && a == "-O") {
                     i += 2;
                     continue;
                 }
@@ -2954,11 +3137,33 @@ pub(crate) fn glob_matches(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+fn is_stdin_device_path(arg: &str) -> bool {
+    matches!(
+        arg.trim(),
+        "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"
+    )
+}
+
+fn contains_word_ascii(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    for (pos, _) in haystack.match_indices(needle) {
+        let before_ok = pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        let after_pos = pos + nlen;
+        let after_ok = after_pos >= bytes.len()
+            || !(bytes[after_pos].is_ascii_alphanumeric() || bytes[after_pos] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when `interp` invoked with `args` actually executes **stdin as code**
-/// (`curl url | sh`, `curl url | bash -s -- foo`, `curl url | python3`, `curl url | python3 -`,
-/// `irm url | iex`), and `false` when a local script file or non-exec inline filter is passed
-/// (`curl api | python3 parse.py`, `curl api | node format.js`, `curl api | bash scripts/sum.sh`,
-/// `curl api | perl -ne 'print if /x/'`).
+/// (`curl url | sh`, `curl url | bash -s -- foo`, `curl url | bash /dev/stdin`, `curl url | sh +x`,
+/// `curl url | python3`, `curl url | python3 -`, `irm url | iex`), and `false` when a local script
+/// file or non-exec inline filter is passed (`curl api | python3 parse.py`,
+/// `curl api | node format.js`, `curl api | bash scripts/sum.sh`, `curl api | perl -ne 'print if /x/'`).
 fn interpreter_executes_stdin(interp: &str, args: &[&str]) -> bool {
     if matches!(
         interp,
@@ -2971,16 +3176,16 @@ fn interpreter_executes_stdin(interp: &str, args: &[&str]) -> bool {
         let mut i = 0usize;
         while i < args.len() {
             let a = args[i];
-            if a == "--" || a == "-" {
-                // `bash -s -- arg1` or `bash -` reads script from stdin!
+            if a == "--" || is_stdin_device_path(a) {
+                // `bash -s -- arg1`, `bash -`, `bash /dev/stdin`, `bash /dev/fd/0`, `/proc/self/fd/0`
                 return true;
             }
-            if a.starts_with('-') && a.len() > 1 {
+            if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
                 // `-s` explicitly reads commands from stdin (remaining args are `$1 $2 ...`).
-                if !a.starts_with("--") && a[1..].contains('s') {
+                if a.starts_with('-') && !a.starts_with("--") && a[1..].contains('s') {
                     return true;
                 }
-                // `-o pipefail` consumes the next token as an option value, not a script file.
+                // `-o pipefail` / `+o pipefail` consumes the next token as an option value, not a script file.
                 if a == "-o" || a == "+o" {
                     i += 2;
                     continue;
@@ -3005,16 +3210,17 @@ fn interpreter_executes_stdin(interp: &str, args: &[&str]) -> bool {
         let mut i = 0usize;
         while i < args.len() {
             let a = args[i];
-            if a == "-" {
+            if is_stdin_device_path(a) {
                 return true;
             }
             if a == "--" {
-                return i + 1 >= args.len();
+                return i + 1 >= args.len()
+                    || args.get(i + 1).is_some_and(|next| is_stdin_device_path(next));
             }
             if a.starts_with('-') && a.len() > 1 {
                 // Inline program flags (`perl -ne '...'`, `perl -pe '...'`, `perl -e '...'`,
-                // `ruby -e '...'`, `node -e '...'`, `php -r '...'`, `python3 -c '...'`):
-                // stdin is DATA unless the inline program explicitly runs exec/eval/system!
+                // `ruby -ne '...'`, `node -e '...'`, `php -r '...'`, `python3 -c '...'`):
+                // stdin is DATA unless the inline program explicitly runs exec/eval/system/backticks!
                 let is_inline_code_flag = matches!(a, "-e" | "-E" | "-r" | "-c" | "--eval")
                     || (matches!(interp, "perl" | "ruby")
                         && !a.starts_with("--")
@@ -3022,10 +3228,14 @@ fn interpreter_executes_stdin(interp: &str, args: &[&str]) -> bool {
                         && a[1..].contains(['e', 'E']));
                 if is_inline_code_flag {
                     let code = args.get(i + 1).copied().unwrap_or("").to_ascii_lowercase();
-                    return code.contains("eval")
-                        || code.contains("exec(")
-                        || code.contains("system(")
-                        || code.contains("child_process");
+                    let runs_shell_or_eval = contains_word_ascii(&code, "eval")
+                        || contains_word_ascii(&code, "exec")
+                        || contains_word_ascii(&code, "system")
+                        || contains_word_ascii(&code, "popen")
+                        || code.contains("child_process")
+                        || (matches!(interp, "perl" | "ruby")
+                            && (code.contains('`') || contains_word_ascii(&code, "qx")));
+                    return runs_shell_or_eval;
                 }
                 // Flags taking an argument
                 if matches!(a, "-m" | "-I" | "-M" | "-W" | "-X") {

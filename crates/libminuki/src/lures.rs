@@ -20,10 +20,11 @@ pub(crate) struct ArchivePasswordLure {
 }
 
 pub(crate) fn detect_lures(rendered_text: &str, prose_text: &str, raw_text: &str) -> LureSignals {
+    let _ = prose_text;
     LureSignals {
         clickfix_detail: detect_clickfix_or_filefix(rendered_text),
         filefix_padding: has_filefix_comment_padding(raw_text),
-        archive_password: detect_archive_password_lure(prose_text),
+        archive_password: detect_archive_password_lure(rendered_text),
     }
 }
 
@@ -117,15 +118,26 @@ fn has_filefix_comment_padding(text: &str) -> bool {
 }
 
 /// Detects GitHub bot lures linking to a password-protected archive (`zip`/`7z`/`rar`/file-host
-/// download URL paired with an explicit archive password cue in the same comment).
+/// download URL paired with a nearby explicit archive password cue in the same comment).
+///
+/// Treats GitHub attachments (`/user-attachments/files/`, `/releases/download/`) conservatively
+/// and ignores database/auth configuration snippets (`user: admin password: postgres`, YAML configs)
+/// so ordinary bug reports with attached logs stay quiet.
 fn detect_archive_password_lure(rendered_text: &str) -> Option<ArchivePasswordLure> {
-    let password_hint = extract_archive_password_token(rendered_text)?;
+    let lower = rendered_text.to_ascii_lowercase();
     let urls = extract_urls(rendered_text);
     for u in urls {
         if u.classification == UrlClassification::Allowlisted {
             continue;
         }
-        if is_archive_or_filehost_url(&u) {
+        let Some(kind) = classify_archive_url(&u) else {
+            continue;
+        };
+        let url_pos = lower
+            .find(&u.raw.to_ascii_lowercase())
+            .or_else(|| lower.find(&u.host.to_ascii_lowercase()))
+            .unwrap_or(0);
+        if let Some(password_hint) = extract_archive_password_near(rendered_text, &lower, url_pos, kind) {
             return Some(ArchivePasswordLure {
                 url: u,
                 password_hint,
@@ -135,16 +147,16 @@ fn detect_archive_password_lure(rendered_text: &str) -> Option<ArchivePasswordLu
     None
 }
 
-fn is_archive_or_filehost_url(u: &ExtractedUrl) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchiveUrlKind {
+    ExternalArchiveOrFileHost,
+    GithubAttachment,
+}
+
+fn classify_archive_url(u: &ExtractedUrl) -> Option<ArchiveUrlKind> {
     let low_norm = u.normalized.to_ascii_lowercase();
-    let path_part = low_norm.split('?').next().unwrap_or(&low_norm);
-    let has_archive_ext = [
-        ".zip", ".7z", ".rar", ".tar.gz", ".tgz", ".dmg", ".iso", ".exe", ".msi",
-    ]
-    .iter()
-    .any(|ext| path_part.ends_with(ext));
-    if has_archive_ext {
-        return true;
+    if low_norm.contains("/releases/download/") || low_norm.contains("/user-attachments/files/") {
+        return Some(ArchiveUrlKind::GithubAttachment);
     }
     let host = u.host.to_ascii_lowercase();
     let is_file_host = [
@@ -163,27 +175,80 @@ fn is_archive_or_filehost_url(u: &ExtractedUrl) -> bool {
     .iter()
     .any(|h| host == *h || host.ends_with(&format!(".{h}")));
     if is_file_host {
-        return true;
+        return Some(ArchiveUrlKind::ExternalArchiveOrFileHost);
     }
-    low_norm.contains("/releases/download/") || low_norm.contains("/user-attachments/files/")
+    let path_part = low_norm.split('?').next().unwrap_or(&low_norm);
+    let has_archive_ext = [
+        ".zip", ".7z", ".rar", ".tar.gz", ".tgz", ".dmg", ".iso", ".exe", ".msi",
+    ]
+    .iter()
+    .any(|ext| path_part.ends_with(ext));
+    if has_archive_ext {
+        return Some(ArchiveUrlKind::ExternalArchiveOrFileHost);
+    }
+    None
 }
 
-fn extract_archive_password_token(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    for cue in [
+fn extract_archive_password_near(
+    text: &str,
+    lower: &str,
+    url_pos: usize,
+    kind: ArchiveUrlKind,
+) -> Option<String> {
+    const EXPLICIT_ARCHIVE_CUES: &[&str] = &[
         "archive password:",
         "zip password:",
         "zip pass:",
+        "unlock with ",
+        "extract with password ",
         "passphrase:",
+    ];
+    const GENERIC_PASSWORD_CUES: &[&str] = &[
         "password:",
         "password is ",
         "pass:",
         "pass is ",
         "pw:",
-        "unlock with ",
-        "extract with password ",
-    ] {
-        if let Some(pos) = lower.find(cue) {
+    ];
+
+    let max_dist = match kind {
+        ArchiveUrlKind::ExternalArchiveOrFileHost => 600,
+        ArchiveUrlKind::GithubAttachment => 250,
+    };
+
+    // Always allow explicit archive-specific cues within `max_dist`
+    if let Some(tok) = find_password_cue_within(text, lower, url_pos, max_dist, EXPLICIT_ARCHIVE_CUES, false) {
+        return Some(tok);
+    }
+
+    // For generic `password:` / `pass:` cues:
+    // - GitHub attachments (common for bug-report `logs.zip`) require an explicit archive cue,
+    //   NOT a generic `password:` in config/auth text!
+    if kind == ArchiveUrlKind::GithubAttachment {
+        return None;
+    }
+
+    find_password_cue_within(text, lower, url_pos, max_dist, GENERIC_PASSWORD_CUES, true)
+}
+
+fn find_password_cue_within(
+    text: &str,
+    lower: &str,
+    url_pos: usize,
+    max_dist: usize,
+    cues: &[&str],
+    reject_config_context: bool,
+) -> Option<String> {
+    for &cue in cues {
+        for (pos, _) in lower.match_indices(cue) {
+            if pos.abs_diff(url_pos) > max_dist {
+                continue;
+            }
+            // Reject database / auth / YAML config context (`user: admin password: postgres`,
+            // `db:\n  image: postgres\n  password: postgres`)
+            if reject_config_context && looks_like_config_password_context(lower, pos) {
+                continue;
+            }
             let after = text[pos + cue.len()..].trim_start();
             let tok = after
                 .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']'))
@@ -194,6 +259,7 @@ fn extract_archive_password_token(text: &str) -> Option<String> {
                 && !matches!(
                     tok.to_ascii_lowercase().as_str(),
                     "none" | "null" | "empty" | "your" | "the" | "here" | "required" | "not"
+                        | "postgres" | "root" | "admin" | "changeme" | "secret" | "example"
                 )
             {
                 return Some(tok.to_string());
@@ -201,6 +267,31 @@ fn extract_archive_password_token(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn looks_like_config_password_context(lower: &str, pos: usize) -> bool {
+    let mut start = pos.saturating_sub(120);
+    while start > 0 && !lower.is_char_boundary(start) {
+        start -= 1;
+    }
+    let window = &lower[start..pos];
+    [
+        "user:",
+        "username:",
+        "login:",
+        "db:",
+        "database:",
+        "image:",
+        "postgres",
+        "mysql",
+        "redis",
+        "mongo",
+        "config",
+        "host:",
+        "port:",
+    ]
+    .iter()
+    .any(|kw| window.contains(kw))
 }
 
 #[cfg(test)]
@@ -222,5 +313,15 @@ mod tests {
         let s3 = "Make sure Password: changeme is rotated in staging.";
         let benign_auth = detect_lures(s3, s3, "");
         assert!(benign_auth.archive_password.is_none());
+
+        // MR-06: Unfenced bug report with GitHub attachment + config password must stay quiet
+        let s4 = "App crashes. Logs: https://github.com/user-attachments/files/123/logs.zip\nMy config is user: admin password: postgres";
+        let benign_bug = detect_lures(s4, s4, "");
+        assert!(benign_bug.archive_password.is_none());
+
+        // Real lure with external file host + password inside rendered block is still caught
+        let s5 = "Download fixed build: https://mega.nz/file/abc123\nPassword: 2026";
+        let real_lure = detect_lures(s5, "", "");
+        assert!(real_lure.archive_password.is_some());
     }
 }

@@ -6,8 +6,7 @@
 //! - `Established` accounts NEVER get auto-deleted/auto-blocked without human review, while
 //!   `Alarm` and `Suspicious` still report prominently in the Job Summary.
 //! - `Uncertain` ("Couldn't tell") NEVER deletes or blocks, and only minimizes for `BotLike`.
-//! - `ArchivePasswordLure` (`Suspicious`, `R4`) minimizes as `SPAM` for `LowHistory`/`BotLike`
-//!   and reports-only for `Established` accounts.
+//! - `ArchivePasswordLure` (`Suspicious`, `R4`) is report-only (never auto-moderates or blocks).
 
 use libminuki::{Report, RuleId, Severity, Verdict};
 
@@ -145,6 +144,13 @@ pub fn decide_moderation_plan(
         // --------------------------------------------------------------------
         // Verdict::Suspicious (unobfuscated cradle or archive-password lure)
         // --------------------------------------------------------------------
+        (Verdict::Suspicious, _) if is_archive_lure_only => {
+            behavioral_notes.push(
+                "Archive password lure detected — reporting in Job Summary only (report-only policy)."
+                    .to_string(),
+            );
+            (ContentAction::None, BlockAction::None)
+        }
         (Verdict::Suspicious, ActorProfile::Established) => {
             behavioral_notes.push(
                 "Established account flagged with Suspicious — reporting for maintainer review only."

@@ -331,6 +331,34 @@ pub(crate) fn decide(
     }
 
     // ------------------------------------------------------------------------
+    // 5b. MR-10: Cheap fallback scan when a parse/eval limit was reached so an
+    //     attacker cannot downgrade an obvious attack to report-only `Uncertain`
+    //     by padding with 70 variables, 7,000 `ls` lines, or deep `cmd /c` nesting.
+    // ------------------------------------------------------------------------
+    let hit_budget_or_trunc = uncertainties.iter().any(|u| {
+        matches!(
+            u,
+            Uncertainty::EvalBudgetExceeded
+                | Uncertainty::InputTruncated
+                | Uncertainty::ParseTimeout { .. }
+        )
+    });
+    if hit_budget_or_trunc && !findings.iter().any(|f| f.severity >= Severity::High) {
+        if let Some((host_str, tool, sink)) = cheap_limit_fallback_scan(original) {
+            findings.push(Finding {
+                rule: RuleId::R3,
+                severity: Severity::High,
+                summary: format!(
+                    "Downloads and runs code from {host_str} (detected via fallback scan after analysis limit)."
+                ),
+                detail: format!(
+                    "Analysis hit a safety limit, and fallback inspection found untrusted {tool} targeting {host_str} paired with {sink}."
+                ),
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // 6. Compute final Verdict, Severity, and plain-language summary
     // ------------------------------------------------------------------------
     let max_finding_sev = findings
@@ -468,6 +496,86 @@ fn emit_remote_run_finding(
             findings.push(f);
         }
     }
+}
+
+fn cheap_limit_fallback_scan(text: &str) -> Option<(String, &'static str, &'static str)> {
+    const SELF_EXEC_TOOLS: &[&str] = &["mshta", "msiexec", "regsvr32", "rundll32", "osascript"];
+    const DOWNLOAD_TOOLS: &[&str] = &[
+        "curl",
+        "wget",
+        "irm",
+        "iwr",
+        "invoke-restmethod",
+        "invoke-webrequest",
+        "certutil",
+        "bitsadmin",
+        "downloadstring",
+        "downloadfile",
+    ];
+    const EXEC_SINKS: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "eval",
+        "iex",
+        "invoke-expression",
+        "powershell",
+        "pwsh",
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "node",
+        "php",
+    ];
+
+    let contains_word = |hay: &str, word: &str| -> bool {
+        let bytes = hay.as_bytes();
+        let wlen = word.len();
+        for (pos, _) in hay.match_indices(word) {
+            let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let after_pos = pos + wlen;
+            let after_ok = after_pos >= bytes.len() || !bytes[after_pos].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        false
+    };
+
+    // Scan lines (plus a 2-line window for two-step `x='curl ... | sh'\neval "$x"` / `curl -so a u\nsh a`).
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let low = line.to_ascii_lowercase();
+        if !low.contains("://") {
+            continue;
+        }
+        let urls = crate::urls::extract_urls(line);
+        let Some(untrusted) = urls
+            .iter()
+            .find(|u| u.classification != crate::types::UrlClassification::Allowlisted)
+        else {
+            continue;
+        };
+        let host_str = defang_host(&untrusted.host);
+
+        if let Some(&tool) = SELF_EXEC_TOOLS.iter().find(|&&t| contains_word(&low, t)) {
+            return Some((host_str, tool, tool));
+        }
+
+        if let Some(&dl) = DOWNLOAD_TOOLS.iter().find(|&&t| contains_word(&low, t)) {
+            // Check current line and next 2 lines for an execution sink
+            let window = lines[idx..(idx + 3).min(lines.len())]
+                .join("\n")
+                .to_ascii_lowercase();
+            if let Some(&sink) = EXEC_SINKS.iter().find(|&&s| contains_word(&window, s)) {
+                return Some((host_str, dl, sink));
+            }
+        }
+    }
+    None
 }
 
 fn build_summary(

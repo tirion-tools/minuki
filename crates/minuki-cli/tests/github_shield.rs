@@ -993,7 +993,7 @@ fn botlike_cross_repo_burst_deletes_and_blocks() {
 }
 
 #[test]
-fn archive_password_lure_minimizes_for_low_history_and_reports_only_for_established() {
+fn archive_password_lure_is_report_only_for_all_profiles() {
     let event_file = std::env::temp_dir().join(format!(
         "minuki-archive-lure-{}.json",
         std::process::id()
@@ -1020,7 +1020,7 @@ fn archive_password_lure_minimizes_for_low_history_and_reports_only_for_establis
     });
     std::fs::write(&event_file, serde_json::to_string(&payload).unwrap()).unwrap();
 
-    // 1. LowHistory -> minimizes as SPAM, never auto-blocks
+    // 1. LowHistory -> report-only (MR-06: archive lures never auto-minimize or block)
     let low_server = MockGitHubServer::start_with_actor(204, MockActorKind::DefaultLowHistory);
     let out_low = minuki_cmd()
         .args([
@@ -1043,8 +1043,9 @@ fn archive_password_lure_minimizes_for_low_history_and_reports_only_for_establis
     assert!(out_low.status.success());
     let parsed_low: Value = serde_json::from_slice(&out_low.stdout).unwrap();
     assert_eq!(parsed_low["report"]["verdict"], "suspicious");
-    assert_eq!(parsed_low["execution"]["content_status"], "minimized_as_spam");
+    assert_eq!(parsed_low["execution"]["content_status"], "no_action");
     assert_eq!(parsed_low["execution"]["block_status"], "no_action");
+    assert!(low_server.take_mutation_requests().is_empty());
 
     // 2. Established -> report-only (0 mutations)
     let est_server = MockGitHubServer::start_with_actor(204, MockActorKind::Established);
@@ -1070,6 +1071,43 @@ fn archive_password_lure_minimizes_for_low_history_and_reports_only_for_establis
     assert_eq!(parsed_est["plan"]["actor_profile"], "established");
     assert_eq!(parsed_est["execution"]["content_status"], "no_action");
     assert!(est_server.take_mutation_requests().is_empty());
+}
+
+#[test]
+fn dry_run_performs_reputation_lookup_and_excludes_self_merged_prs() {
+    let server = MockGitHubServer::start_with_actor(204, MockActorKind::Established);
+    let out = minuki_cmd()
+        .args([
+            "github-check",
+            "--event-name",
+            "issue_comment",
+            "--event-path",
+            fixture_path("issue7_clickfix_bot.json").to_str().unwrap(),
+            "--token",
+            "ghs_mod_token",
+            "--api-base",
+            &server.base_url,
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("run minuki dry-run");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // MR-08: Dry run still runs read-only actor lookup and resolves Established profile
+    assert_eq!(parsed["actor"]["lookup_performed"], true);
+    assert_eq!(parsed["plan"]["actor_profile"], "established");
+    assert_eq!(parsed["execution"]["content_status"], "dry_run: None");
+    // Zero mutating requests made
+    assert!(server.take_mutation_requests().is_empty());
+    // MR-07: PR search query excludes self-owned repos via `-user:`
+    let all_reqs = server.take_requests();
+    assert!(
+        all_reqs
+            .iter()
+            .any(|r| r.path.starts_with("/search/issues") && r.path.contains("-user:synthetic-malware-bot")),
+        "expected -user:<login> in search query, got: {all_reqs:?}"
+    );
 }
 
 #[test]
