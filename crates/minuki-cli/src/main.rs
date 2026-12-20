@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod github;
-mod minusone_pass;
+mod policy;
+mod reputation;
 
 use std::env;
 use std::io::{self, Read};
@@ -52,8 +53,8 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliSeverity::High)]
         fail_on: CliSeverity,
 
-        /// Skip optional minusone AST deobfuscation pass (when compiled with --features minusone)
-        #[arg(long)]
+        /// Compatibility no-op (AST unfolding now runs natively in libminuki on stable Rust)
+        #[arg(long, hide = true)]
         no_deep: bool,
     },
 
@@ -111,8 +112,12 @@ enum Commands {
         #[arg(long)]
         fail_on_detect: bool,
 
-        /// Skip optional minusone AST deobfuscation pass (when compiled with --features minusone)
+        /// Skip GitHub REST actor-substance reputation lookups
         #[arg(long)]
+        no_reputation: bool,
+
+        /// Compatibility no-op (AST unfolding now runs natively in libminuki on stable Rust)
+        #[arg(long, hide = true)]
         no_deep: bool,
     },
 
@@ -191,15 +196,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             };
 
-            let base = if document {
+            let _ = no_deep;
+            let report = if document {
                 inspect_document(&text)
             } else {
                 inspect(&text)
-            };
-            let report = if no_deep {
-                base
-            } else {
-                minusone_pass::enhance_report(&text, base, document)
             };
 
             if !quiet {
@@ -238,8 +239,10 @@ fn main() -> ExitCode {
             dry_run,
             json,
             fail_on_detect,
+            no_reputation,
             no_deep,
         } => {
+            let _ = no_deep;
             let resolved_event_name = event_name
                 .or_else(|| non_empty_env("GITHUB_EVENT_NAME"))
                 .unwrap_or_else(|| "issue_comment".to_string());
@@ -277,7 +280,7 @@ fn main() -> ExitCode {
                 block_user: block_user && !no_block,
                 block_contributors,
                 dry_run,
-                deep_deobfuscate: !no_deep,
+                no_reputation,
                 step_summary_path: non_empty_env("GITHUB_STEP_SUMMARY").map(PathBuf::from),
                 github_output_path: non_empty_env("GITHUB_OUTPUT").map(PathBuf::from),
             };

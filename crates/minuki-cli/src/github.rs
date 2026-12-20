@@ -3,11 +3,14 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use libminuki::{Report, RuleId, Severity, defang_host, inspect_document};
+use libminuki::{Report, Severity, defang_host, inspect_document};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-const RAPID_REPLY_THRESHOLD_SECS: i64 = 90;
+use crate::policy::decide_moderation_plan;
+use crate::reputation::{ActorAssessment, ActorProfile, assess_actor};
+
+pub(crate) const RAPID_REPLY_THRESHOLD_SECS: i64 = 90;
 const USER_AGENT: &str = "minuki-github/0.1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -29,7 +32,7 @@ pub struct GithubCheckOptions {
     pub block_user: bool,
     pub block_contributors: bool,
     pub dry_run: bool,
-    pub deep_deobfuscate: bool,
+    pub no_reputation: bool,
     pub step_summary_path: Option<PathBuf>,
     pub github_output_path: Option<PathBuf>,
 }
@@ -90,6 +93,7 @@ pub enum BlockAction {
 #[derive(Debug, Clone, Serialize)]
 pub struct ModerationPlan {
     pub effective_severity: Severity,
+    pub actor_profile: ActorProfile,
     pub behavioral_notes: Vec<String>,
     pub content_action: ContentAction,
     pub block_action: BlockAction,
@@ -119,6 +123,7 @@ pub struct GithubCheckOutcome {
     pub skip_reason: Option<String>,
     pub event: Option<ParsedGithubEvent>,
     pub report: Option<Report>,
+    pub actor: Option<ActorAssessment>,
     pub plan: Option<ModerationPlan>,
     pub execution: Option<ExecutionLog>,
 }
@@ -139,18 +144,15 @@ pub fn run_github_check(opts: &GithubCheckOptions) -> Result<GithubCheckOutcome,
             )),
             event: None,
             report: None,
+            actor: None,
             plan: None,
             execution: None,
         });
     };
 
-    let base_report = inspect_document(&event.body);
-    let report = if opts.deep_deobfuscate {
-        crate::minusone_pass::enhance_report(&event.body, base_report, true)
-    } else {
-        base_report
-    };
-    let plan = evaluate_moderation_plan(&event, &report, opts);
+    let report = inspect_document(&event.body);
+    let actor = assess_actor(&event, &report, opts);
+    let plan = decide_moderation_plan(&event, &report, &actor, opts);
     let execution = execute_moderation_plan(&event, &plan, opts);
 
     let outcome = GithubCheckOutcome {
@@ -158,6 +160,7 @@ pub fn run_github_check(opts: &GithubCheckOptions) -> Result<GithubCheckOutcome,
         skip_reason: None,
         event: Some(event),
         report: Some(report),
+        actor: Some(actor),
         plan: Some(plan),
         execution: Some(execution),
     };
@@ -421,143 +424,15 @@ fn parse_github_event(event_name: &str, v: &Value) -> Result<Option<ParsedGithub
     }
 }
 
-fn is_maintainer_association(assoc: &str) -> bool {
+pub(crate) fn is_maintainer_association(assoc: &str) -> bool {
     matches!(assoc, "OWNER" | "MEMBER" | "COLLABORATOR")
 }
 
-fn is_untrusted_association(assoc: &str) -> bool {
+pub(crate) fn is_untrusted_association(assoc: &str) -> bool {
     matches!(
         assoc,
         "NONE" | "FIRST_TIMER" | "FIRST_TIME_CONTRIBUTOR" | "MANNEQUIN" | ""
     )
-}
-
-fn evaluate_moderation_plan(
-    event: &ParsedGithubEvent,
-    report: &Report,
-    opts: &GithubCheckOptions,
-) -> ModerationPlan {
-    let mut effective_severity = report.severity;
-    let mut behavioral_notes = Vec::new();
-
-    let untrusted = is_untrusted_association(&event.author_association);
-    let rapid_reply = event
-        .reply_latency_secs
-        .is_some_and(|s| (0..=RAPID_REPLY_THRESHOLD_SECS).contains(&s));
-
-    if rapid_reply && untrusted {
-        let secs = event.reply_latency_secs.unwrap_or(0);
-        behavioral_notes.push(format!(
-            "Rapid bot-like reply latency ({secs}s after parent opened) from {} author.",
-            event.author_association
-        ));
-        if effective_severity == Severity::High {
-            effective_severity = Severity::Critical;
-            behavioral_notes.push(
-                "Escalated High -> Critical due to rapid reply from untrusted account.".to_string(),
-            );
-        }
-    }
-
-    if is_maintainer_association(&event.author_association) {
-        behavioral_notes.push(format!(
-            "Maintainer bypass active for author_association={}.",
-            event.author_association
-        ));
-        return ModerationPlan {
-            effective_severity,
-            behavioral_notes,
-            content_action: if effective_severity >= Severity::High {
-                ContentAction::SkipMaintainer
-            } else {
-                ContentAction::None
-            },
-            block_action: if effective_severity >= Severity::Critical {
-                BlockAction::SkipMaintainer
-            } else {
-                BlockAction::None
-            },
-        };
-    }
-
-    // Never auto-block GitHub's own bots (e.g. dependabot[bot], github-actions[bot])
-    let is_github_bot = event.author_login.ends_with("[bot]");
-
-    let (content_action, block_action) = match effective_severity {
-        Severity::Critical => {
-            let content = match event.event_kind {
-                EventKind::Issue => ContentAction::CloseAndLockIssue,
-                EventKind::PullRequest => ContentAction::CloseAndLockPullRequest,
-                EventKind::Discussion => ContentAction::CloseAndLockDiscussion,
-                // GitHub has no REST delete endpoint for submitted PR review bodies, so minimize via GraphQL.
-                EventKind::PullRequestReview => ContentAction::MinimizeSpam,
-                EventKind::IssueComment
-                | EventKind::PullRequestReviewComment
-                | EventKind::DiscussionComment => match opts.critical_action {
-                    CriticalAction::Delete => ContentAction::DeleteComment,
-                    CriticalAction::Minimize => ContentAction::MinimizeSpam,
-                },
-            };
-
-            let block = if !opts.block_user || is_github_bot || event.author_login.is_empty() {
-                BlockAction::SkipDisabled
-            } else if event.author_association == "CONTRIBUTOR" && !opts.block_contributors {
-                BlockAction::SkipContributor
-            } else {
-                BlockAction::BlockUser
-            };
-
-            (content, block)
-        }
-        Severity::High => {
-            let content = match event.event_kind {
-                EventKind::Issue => {
-                    if untrusted {
-                        ContentAction::CloseAndLockIssue
-                    } else {
-                        ContentAction::None
-                    }
-                }
-                EventKind::PullRequest => {
-                    if untrusted {
-                        ContentAction::CloseAndLockPullRequest
-                    } else {
-                        ContentAction::None
-                    }
-                }
-                EventKind::Discussion => {
-                    if untrusted {
-                        ContentAction::CloseAndLockDiscussion
-                    } else {
-                        ContentAction::None
-                    }
-                }
-                EventKind::IssueComment
-                | EventKind::PullRequestReview
-                | EventKind::PullRequestReviewComment
-                | EventKind::DiscussionComment => ContentAction::MinimizeSpam,
-            };
-            (content, BlockAction::None)
-        }
-        Severity::Medium | Severity::Low | Severity::Info => {
-            (ContentAction::None, BlockAction::None)
-        }
-    };
-
-    // Note ClickFix + R1 combo explicitly for audit clarity
-    if report.has_rule(RuleId::R1) && report.has_rule(RuleId::R4) {
-        behavioral_notes.push(
-            "Confirmed ClickFix malware bot pattern (obfuscated download-and-exec + Run/PowerShell lure)."
-                .to_string(),
-        );
-    }
-
-    ModerationPlan {
-        effective_severity,
-        behavioral_notes,
-        content_action,
-        block_action,
-    }
 }
 
 // ============================================================================
@@ -1138,6 +1013,8 @@ fn append_step_summary(path: &PathBuf, outcome: &GithubCheckOutcome) -> Result<(
     md.push_str("| Field | Value |\n| --- | --- |\n");
     md.push_str(&format!("| Repository | `{}/{}` |\n", ev.repo_owner, ev.repo_name));
     md.push_str(&format!("| Author | `@{}` (`{}`) |\n", ev.author_login, ev.author_association));
+    md.push_str(&format!("| Verdict | `{}` |\n", report.verdict.as_str()));
+    md.push_str(&format!("| Actor profile | `{:?}` |\n", plan.actor_profile));
     if let Some(secs) = ev.reply_latency_secs {
         md.push_str(&format!("| Reply latency | `{secs}s` |\n"));
     }
@@ -1146,6 +1023,22 @@ fn append_step_summary(path: &PathBuf, outcome: &GithubCheckOutcome) -> Result<(
     }
     md.push_str(&format!("| Content action | `{}` |\n", exec.content_status));
     md.push_str(&format!("| Block action | `{}` |\n\n", exec.block_status));
+
+    if !plan.behavioral_notes.is_empty() {
+        md.push_str("### Actor & Behavioral Signals\n");
+        for note in &plan.behavioral_notes {
+            md.push_str(&format!("- {note}\n"));
+        }
+        md.push('\n');
+    }
+
+    if !report.uncertainties.is_empty() {
+        md.push_str("### Inspection Uncertainties\n");
+        for u in &report.uncertainties {
+            md.push_str(&format!("- {}\n", u.describe()));
+        }
+        md.push('\n');
+    }
 
     if !report.extracted_urls.is_empty() {
         md.push_str("### Defanged IOCs\n");
@@ -1232,6 +1125,16 @@ fn write_github_outputs(path: &PathBuf, outcome: &GithubCheckOutcome) -> Result<
         .as_ref()
         .map(|p| p.effective_severity.as_str())
         .unwrap_or("info");
+    let verdict = outcome
+        .report
+        .as_ref()
+        .map(|r| r.verdict.as_str())
+        .unwrap_or("clean");
+    let actor_profile = outcome
+        .plan
+        .as_ref()
+        .map(|p| format!("{:?}", p.actor_profile).to_ascii_lowercase())
+        .unwrap_or_else(|| "unknown".to_string());
     let content_status = outcome
         .execution
         .as_ref()
@@ -1249,8 +1152,22 @@ fn write_github_outputs(path: &PathBuf, outcome: &GithubCheckOutcome) -> Result<
         .unwrap_or("");
 
     writeln!(file, "severity={severity}").map_err(|e| e.to_string())?;
+    writeln!(file, "verdict={verdict}").map_err(|e| e.to_string())?;
+    writeln!(file, "actor_profile={actor_profile}").map_err(|e| e.to_string())?;
     writeln!(file, "content_action={content_status}").map_err(|e| e.to_string())?;
     writeln!(file, "block_action={block_status}").map_err(|e| e.to_string())?;
     writeln!(file, "author={author}").map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_markdown_fence;
+
+    #[test]
+    fn safe_markdown_fence_exceeds_embedded_backtick_runs() {
+        assert_eq!(safe_markdown_fence("plain command"), "```");
+        assert_eq!(safe_markdown_fence("before ``` after"), "````");
+        assert_eq!(safe_markdown_fence("````nested````"), "`````");
+    }
 }
