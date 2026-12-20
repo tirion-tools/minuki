@@ -21,6 +21,70 @@ pub const DEFAULT_MAX_EXPANDED_BYTES: usize = 131_072;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum Verdict {
+    /// No linked malicious behavior or lure detected.
+    Clean,
+    /// Input hit a bound, parse limit, or unresolved dynamic target ("Couldn't tell").
+    /// Never triggers automated moderation by itself.
+    Uncertain,
+    /// Unobfuscated untrusted download-and-execute, standalone tampering, or archive-password lure.
+    Suspicious,
+    /// Obfuscated/hidden/ClickFix-linked attack, credential exfiltration, or undecodable executed payload.
+    Alarm,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Clean => "clean",
+            Verdict::Uncertain => "uncertain",
+            Verdict::Suspicious => "suspicious",
+            Verdict::Alarm => "alarm",
+        }
+    }
+}
+
+impl fmt::Display for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Reason why static analysis could not fully resolve an input ("Couldn't tell").
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum Uncertainty {
+    InputTruncated,
+    ParseTimeout { grammar: String },
+    EvalBudgetExceeded,
+    UndecodableEncodedPayload,
+    UnresolvedDynamicTarget { interpreter: String },
+}
+
+impl Uncertainty {
+    pub fn describe(&self) -> String {
+        match self {
+            Uncertainty::InputTruncated => "input exceeded maximum inspection size".to_string(),
+            Uncertainty::ParseTimeout { grammar } => {
+                format!("{grammar} parser hit time or complexity cap")
+            }
+            Uncertainty::EvalBudgetExceeded => {
+                "static AST evaluator hit step or depth cap".to_string()
+            }
+            Uncertainty::UndecodableEncodedPayload => {
+                "encoded payload fed into execution could not be decoded".to_string()
+            }
+            Uncertainty::UnresolvedDynamicTarget { interpreter } => {
+                format!("dynamic target passed to {interpreter} could not be resolved statically")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
 pub enum Severity {
     Info,
@@ -112,6 +176,11 @@ pub enum ObfuscationKind {
     EnvVarSlice,
     Base64Decode,
     EncodedCommand,
+    IfsSplit,
+    BraceExpansion,
+    GlobbedBinary,
+    DynamicLookup,
+    GzipDecompress,
 }
 
 impl ObfuscationKind {
@@ -134,6 +203,11 @@ impl ObfuscationKind {
             ObfuscationKind::EnvVarSlice => "cmd environment-variable slicing",
             ObfuscationKind::Base64Decode => "Base64-encoded payload",
             ObfuscationKind::EncodedCommand => "PowerShell -EncodedCommand",
+            ObfuscationKind::IfsSplit => "POSIX $IFS separator obfuscation",
+            ObfuscationKind::BraceExpansion => "Bash brace-expansion command obfuscation",
+            ObfuscationKind::GlobbedBinary => "globbed executable path evasion",
+            ObfuscationKind::DynamicLookup => "dynamic command/alias lookup evasion",
+            ObfuscationKind::GzipDecompress => "compressed payload stream decompression",
         }
     }
 }
@@ -215,6 +289,7 @@ impl InspectConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Report {
+    pub verdict: Verdict,
     pub severity: Severity,
     pub summary: String,
     pub original: String,
@@ -223,9 +298,9 @@ pub struct Report {
     pub extracted_urls: Vec<ExtractedUrl>,
     pub obfuscations: Vec<ObfuscationKind>,
     pub findings: Vec<Finding>,
+    pub uncertainties: Vec<Uncertainty>,
     pub rounds: usize,
-    /// True when part of the input was not inspected. Severity is then at least `Medium`,
-    /// because the uninspected part may hold a payload.
+    /// True when part of the input was not inspected. Verdict is then at least `Uncertain`.
     pub truncated: bool,
 }
 

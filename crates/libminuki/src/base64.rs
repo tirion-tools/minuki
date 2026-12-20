@@ -86,21 +86,6 @@ pub(crate) fn decode_utf8_base64(input: &str, max_decoded_bytes: usize) -> Optio
     }
 }
 
-/// Decode Base64 trying UTF-16LE first (when `prefer_utf16le`) then UTF-8.
-pub(crate) fn decode_text_base64(
-    input: &str,
-    max_decoded_bytes: usize,
-    prefer_utf16le: bool,
-) -> Option<String> {
-    if prefer_utf16le {
-        decode_utf16le_base64(input, max_decoded_bytes)
-            .or_else(|| decode_utf8_base64(input, max_decoded_bytes))
-    } else {
-        decode_utf8_base64(input, max_decoded_bytes)
-            .or_else(|| decode_utf16le_base64(input, max_decoded_bytes))
-    }
-}
-
 fn is_mostly_printable(s: &str) -> bool {
     let total = s.chars().count();
     if total == 0 {

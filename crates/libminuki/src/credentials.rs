@@ -43,6 +43,29 @@ pub(crate) fn credential_access_hits(lower: &str) -> Vec<&'static str> {
     if SSH_KEYS.iter().any(|k| reads_private_key(lower, k)) {
         hits.push("SSH private key");
     }
+
+    // Archiving entire ~/.ssh or ~/.aws directories (`tar czf - ~/.ssh ~/.aws | curl ...`)
+    let first_cmd = lower
+        .split_whitespace()
+        .next()
+        .map(|t| t.rsplit(['/', '\\']).next().unwrap_or(t))
+        .unwrap_or("");
+    let is_archive_cmd = matches!(
+        first_cmd,
+        "tar" | "zip" | "7z" | "7za" | "compress-archive"
+    );
+    if is_archive_cmd {
+        if (lower.contains("~/.ssh") || lower.contains("$home/.ssh"))
+            && !hits.contains(&"SSH private key")
+        {
+            hits.push("SSH private key");
+        }
+        if (lower.contains("~/.aws") || lower.contains("$home/.aws"))
+            && !hits.contains(&"AWS credentials")
+        {
+            hits.push("AWS credentials");
+        }
+    }
     hits
 }
 
