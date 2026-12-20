@@ -718,13 +718,16 @@ dependencies = [
 name = "minuki-cli"
 version = "0.3.0"
 dependencies = [
+ "base64",
  "clap",
  "libminuki",
  "minuki-sandbox",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
  "ureq",
+ "url",
 ]
 
 [[package]]

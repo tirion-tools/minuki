@@ -4,6 +4,7 @@ mod github;
 mod hooks;
 mod policy;
 mod reputation;
+mod update;
 
 use std::env;
 use std::io::{self, Read};
@@ -180,6 +181,79 @@ enum Commands {
         /// Print planned removals without modifying any profile file
         #[arg(long)]
         dry_run: bool,
+    },
+
+    /// Check for or apply cryptographically signed Minuki releases (Ed25519 + SHA-256)
+    Update {
+        /// Only check if a newer signed release is available; do not download or modify binaries
+        #[arg(long)]
+        check: bool,
+
+        /// Emit a desktop notification when an update is available or applied
+        #[arg(long)]
+        notify: bool,
+
+        /// Pin to a specific release tag (e.g. v0.4.0) instead of querying latest
+        #[arg(long)]
+        tag: Option<String>,
+
+        /// Allow downgrading to an older signed release (never enabled automatically)
+        #[arg(long)]
+        allow_downgrade: bool,
+
+        /// Emit structured JSON update outcome
+        #[arg(long)]
+        json: bool,
+
+        /// Override GitHub repository slug (defaults to tirion-tools/minuki)
+        #[arg(long, default_value = "tirion-tools/minuki")]
+        repo: String,
+
+        /// Override target binary installation directory
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+    },
+
+    /// Install a sandboxed weekly update timer (systemd --user on Linux, Task Scheduler on Windows)
+    InstallUpdater {
+        /// Update mode: check (default, notify-only) or apply (verify + atomic swap + restart guard)
+        #[arg(long, value_enum, default_value_t = update::UpdaterMode::Check)]
+        mode: update::UpdaterMode,
+
+        /// Explicit path to the minuki binary invoked by the timer
+        #[arg(long)]
+        bin: Option<String>,
+
+        /// Print planned changes without writing service/task definitions
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Remove the sandboxed weekly Minuki update timer
+    UninstallUpdater {
+        /// Print planned removals without modifying services/tasks
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Sign release assets into a verifiable Ed25519 manifest (used by release automation)
+    #[command(hide = true)]
+    SignManifest {
+        /// Canonical release tag (e.g. v0.4.0)
+        #[arg(long)]
+        tag: String,
+
+        /// Directory containing built release assets to hash and sign
+        #[arg(long)]
+        dir: PathBuf,
+
+        /// Environment variable containing the base64 32-byte Ed25519 signing seed
+        #[arg(long, default_value = "MINUKI_RELEASE_SIGNING_KEY")]
+        key_env: String,
+
+        /// Key identifier recorded in the signature envelope
+        #[arg(long, default_value = "minuki-2026-primary")]
+        key_id: String,
     },
 }
 
@@ -521,6 +595,104 @@ fn main() -> ExitCode {
                 }
             }
             ExitCode::SUCCESS
+        }
+
+        Commands::Update {
+            check,
+            notify,
+            tag,
+            allow_downgrade,
+            json,
+            repo,
+            install_dir,
+        } => {
+            let opts = update::UpdateOptions {
+                repo,
+                target_tag: tag,
+                check_only: check,
+                notify,
+                allow_downgrade,
+                json,
+                install_dir,
+            };
+            match update::run_update(&opts) {
+                Ok(outcome) => {
+                    if opts.json {
+                        match serde_json::to_string_pretty(&outcome) {
+                            Ok(s) => println!("{s}"),
+                            Err(err) => {
+                                eprintln!("minuki: failed to serialize update outcome: {err}");
+                                return ExitCode::from(1);
+                            }
+                        }
+                    } else {
+                        println!("{}", outcome.message);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("minuki update: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+
+        Commands::InstallUpdater { mode, bin, dry_run } => {
+            let resolved_bin = match bin {
+                Some(b) => b,
+                None => env::current_exe()
+                    .ok()
+                    .and_then(|p| p.to_str().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "minuki".to_string()),
+            };
+            match update::install_updater(mode, &resolved_bin, dry_run) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("minuki install-updater: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+
+        Commands::UninstallUpdater { dry_run } => match update::uninstall_updater(dry_run) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("minuki uninstall-updater: {err}");
+                ExitCode::from(1)
+            }
+        },
+
+        Commands::SignManifest {
+            tag,
+            dir,
+            key_env,
+            key_id,
+        } => {
+            let Some(seed_b64) = non_empty_env(&key_env) else {
+                eprintln!("minuki sign-manifest: env var '{key_env}' is unset or empty");
+                return ExitCode::from(1);
+            };
+            match update::sign_release_manifest(&tag, &dir, &seed_b64, &key_id) {
+                Ok((mpath, spath, pubkey_b64)) => {
+                    println!(
+                        "Signed release manifest: {} and {} (pubkey: {})",
+                        mpath.display(),
+                        spath.display(),
+                        pubkey_b64
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("minuki sign-manifest: {err}");
+                    ExitCode::from(1)
+                }
+            }
         }
     }
 }

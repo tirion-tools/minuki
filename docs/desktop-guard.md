@@ -16,18 +16,25 @@ Minuki provides two local, 100% offline layers of protection against ClickFix, F
 - **Password managers are never read:**
   - **Windows:** checks `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, and `Clipboard Viewer Ignore` *before* calling `GetClipboardData`.
   - **Linux:** checks `x-kde-passwordManagerHint` MIME type on both X11 (`TARGETS`) and Wayland (`zwlr_data_control_offer_v1`) before reading any clipboard bytes.
-- **Oversized copies (`> 64 KiB`)** and non-text clipboard items (images, files) are ignored without reading.
+- **Oversized copies (`> 64 KiB`):** whitespace is trimmed first and the first 64 KiB is inspected (closing whitespace-padding ClickFix bypasses); non-text clipboard items (images, files) are ignored without reading.
 
 ---
 
 ## Platform Notes
 
-### Windows (`minuki-guard.exe`)
-- Uses `HWND_MESSAGE` + `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`) — **0% idle CPU**, zero polling, native tray icon + balloon notifications, no admin/UAC required.
+### Windows (`minuki-guard.exe` & Installer)
+- Download `minuki-<version>-windows-x86_64-setup.exe` from [GitHub Releases](https://github.com/tirion-tools/minuki/releases) (user-scope Inno Setup installer into `%LOCALAPPDATA%\Programs\Minuki`, zero admin/UAC required; optionally enables autostart, PowerShell Enter-key hook, and weekly signed update check).
+- Uses `HWND_MESSAGE` + `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`) — **0% idle CPU**, zero polling, windowless background launch (`windows_subsystem = "windows"`), native tray icon + balloon notifications.
 - Right-click the tray icon to **Restore quarantined clipboard**, **Pause / Resume**, or **Quit**.
-- Install via the Inno Setup installer (`packaging/windows/minuki.iss`) or run `minuki-guard.exe` directly plus `minuki.exe install-hooks --shell powershell`.
 
-### Linux (`minuki-guard`)
+### Ubuntu / Debian (`.deb` Package) & Linux (`minuki-guard`)
+- **Ubuntu / Debian:** Download `minuki_<version>_amd64.deb` from [GitHub Releases](https://github.com/tirion-tools/minuki/releases) and install:
+  ```bash
+  sudo apt install ./minuki_<version>_amd64.deb
+  systemctl --user enable --now minuki-guard.service minuki-update.timer
+  minuki install-hooks --bin /usr/bin/minuki
+  ```
+- **User-scope Linux install (no root):** run `./packaging/linux/install.sh` (installs into `~/.local/bin`, enables `minuki-guard.service`, shell hooks, and weekly check-only updater).
 - **X11:** uses pure-Rust `x11rb` + `XFixesSelectSelectionInput` (event-driven).
 - **Wayland (`KDE Plasma 6`, `Sway`, `Hyprland`, `wlroots`, `COSMIC`):** uses pure-Rust `wayland-client` + `zwlr_data_control_manager_v1`.
 - **GNOME Wayland (Ubuntu default):** GNOME Mutter intentionally blocks background clipboard watchers. `minuki-guard` detects this honestly instead of silently failing and recommends shell `Enter`-key hooks (`minuki install-hooks`), which work identically on GNOME Wayland, X11, tmux, and SSH.
@@ -54,4 +61,25 @@ minuki install-hooks --shell powershell
 
 # Remove cleanly (restores original rc/profile files)
 minuki uninstall-hooks
+```
+
+---
+
+## Sandboxed Signed Updates (`minuki update`)
+
+`minuki-guard` never accesses the network (`PrivateNetwork=yes`). Updates are handled strictly by a separate short-lived `minuki update` process verified against an **Ed25519-signed release manifest** (`minuki-vX.Y.Z-manifest.json` + `.sig`, embedded public key) plus exact SHA-256 and byte-length verification, HTTPS-only GitHub host allowlisting (including redirects), anti-rollback SemVer checks, symlink refusal, private `0o700` staging, pre-swap `--version` smoke tests, and atomic swap with rollback.
+
+```bash
+# Check whether a newer signed release is available (read-only)
+minuki update --check
+
+# Apply a signed update (user-scope Linux/Windows installs swap atomically;
+# Ubuntu .deb installs download & verify the signed .deb into ~/.cache/minuki/)
+minuki update
+
+# Install weekly sandboxed update timer (default: --mode check, notify-only)
+minuki install-updater --mode check
+
+# Remove the weekly update timer
+minuki uninstall-updater
 ```
