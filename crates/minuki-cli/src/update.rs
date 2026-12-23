@@ -539,7 +539,65 @@ fn download_and_verify_asset(
     Ok(())
 }
 
+fn parse_latest_release_redirect_tag(
+    base_url: &Url,
+    location: &str,
+    owner: &str,
+    name: &str,
+) -> Result<String, String> {
+    let next = base_url
+        .join(location)
+        .map_err(|e| format!("invalid latest-release redirect Location '{location}': {e}"))?;
+    let validated = validate_updater_url(next.as_str())?;
+    if !validated
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+    {
+        return Err("latest-release redirect left github.com".to_string());
+    }
+    let prefix = format!("/{owner}/{name}/releases/tag/");
+    let path = validated.path();
+    if path.len() <= prefix.len() || !path[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        return Err(format!("unexpected latest-release redirect path '{path}'"));
+    }
+    let raw_tag = path[prefix.len()..].trim_end_matches('/');
+    if raw_tag.contains('/') {
+        return Err(format!("unexpected nested tag path '{raw_tag}'"));
+    }
+    let parsed = SemVer::parse(raw_tag)?;
+    Ok(format!("v{parsed}"))
+}
+
+fn resolve_latest_tag_via_redirect(
+    agent: &ureq::Agent,
+    owner: &str,
+    name: &str,
+) -> Result<String, String> {
+    let latest_url = format!("https://github.com/{owner}/{name}/releases/latest");
+    let parsed_url = validate_updater_url(&latest_url)?;
+    let resp = agent
+        .head(parsed_url.as_str())
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("HEAD {latest_url} failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Err(format!("expected redirect from releases/latest, got HTTP {status}"));
+    }
+    let loc = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "releases/latest redirect missing Location header".to_string())?;
+    parse_latest_release_redirect_tag(&parsed_url, loc, owner, name)
+}
+
 fn resolve_latest_tag(agent: &ureq::Agent, owner: &str, name: &str) -> Result<String, String> {
+    // Prefer `HEAD https://github.com/<owner>/<repo>/releases/latest` (302 -> .../releases/tag/vX.Y.Z)
+    // so users behind shared VPN/NAT IPs never exhaust GitHub's 60 req/hr unauthenticated API limit.
+    if let Ok(tag) = resolve_latest_tag_via_redirect(agent, owner, name) {
+        return Ok(tag);
+    }
     let api_url = format!("https://api.github.com/repos/{owner}/{name}/releases/latest");
     let raw = fetch_bounded_bytes(
         agent,
@@ -1393,6 +1451,34 @@ mod tests {
             rustls::crypto::CryptoProvider::get_default().is_some(),
             "rustls default CryptoProvider must be installed before HTTPS calls"
         );
+    }
+
+    #[test]
+    fn parse_latest_release_redirect_tag_extracts_canonical_tag_and_rejects_spoofs() {
+        let base = Url::parse("https://github.com/tirion-tools/minuki/releases/latest").unwrap();
+        assert_eq!(
+            parse_latest_release_redirect_tag(
+                &base,
+                "https://github.com/tirion-tools/minuki/releases/tag/v0.4.2",
+                "tirion-tools",
+                "minuki"
+            )
+            .unwrap(),
+            "v0.4.2"
+        );
+        // Reject off-host, HTTP downgrade, wrong repo, or non-SemVer redirects
+        for bad in [
+            "http://github.com/tirion-tools/minuki/releases/tag/v0.4.2",
+            "https://evil.example/tirion-tools/minuki/releases/tag/v0.4.2",
+            "https://github.com/other/repo/releases/tag/v0.4.2",
+            "https://github.com/tirion-tools/minuki/releases/tag/v0.4.2/extra",
+            "https://github.com/tirion-tools/minuki/releases",
+        ] {
+            assert!(
+                parse_latest_release_redirect_tag(&base, bad, "tirion-tools", "minuki").is_err(),
+                "must reject spoofed redirect: {bad}"
+            );
+        }
     }
 
     #[test]

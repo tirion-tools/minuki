@@ -1,8 +1,8 @@
 ; Inno Setup user-scope installer for Minuki CLI & Minuki Clipboard Guard (no UAC/admin required).
-; Build with: iscc /DMyAppVersion=0.4.1 packaging\windows\minuki.iss
+; Build with: iscc /DMyAppVersion=0.4.2 packaging\windows\minuki.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.1"
+  #define MyAppVersion "0.4.2"
 #endif
 
 [Setup]
