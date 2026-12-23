@@ -2,6 +2,11 @@
 
 All notable changes to Minuki are documented here.
 
+## v0.4.2 — GitHub Marketplace Metadata & Rate-Limit-Free Update Discovery
+
+- Shortened `action.yml` `description` to 123 characters to satisfy the GitHub Marketplace 125-character limit.
+- Updated `minuki update` to discover the latest release tag via `HEAD https://github.com/<owner>/<repo>/releases/latest` redirect first (avoiding GitHub's 60 req/hr unauthenticated `api.github.com` rate limit behind shared NAT/VPN IPs), with fallback to `api.github.com`.
+
 ## v0.4.1 — Rustls Provider Initialization Fix for `minuki update`
 
 - Fixed `minuki update` HTTPS client initialization to install `rustls::crypto::ring::default_provider()` before opening TLS connections (preventing panic when `ureq` runs with `rustls-no-provider`), with regression test `hardened_agent_installs_rustls_ring_crypto_provider`.
