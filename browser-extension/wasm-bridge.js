@@ -73,6 +73,14 @@ export async function assessCheckout(payloadObj) {
   return callJson("minuki_assess_checkout", JSON.stringify(payloadObj));
 }
 
+export async function assessWebRtc(payloadObj) {
+  return callJson("minuki_assess_webrtc", JSON.stringify(payloadObj));
+}
+
+export async function assessCardReader(payloadObj) {
+  return callJson("minuki_assess_card_reader", JSON.stringify(payloadObj));
+}
+
 export async function assessNavigation(url) {
   return callJson("minuki_assess_navigation", JSON.stringify({ url: String(url ?? "") }));
 }

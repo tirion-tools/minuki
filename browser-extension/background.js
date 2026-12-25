@@ -3,8 +3,10 @@
 // Zero cloud lookups, zero URL telemetry, zero persistent logging of card data.
 
 import {
+  assessCardReader,
   assessCheckout,
   assessNavigation,
+  assessWebRtc,
   inspectCheckoutScript,
   inspectClipboard,
   inspectFakeCaptcha,
@@ -176,9 +178,35 @@ ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           destination_url: msg.destinationUrl,
           payload: msg.payload || "",
           card_digits: Array.isArray(msg.cardDigits) ? msg.cardDigits : [],
+          recent_card_read: Boolean(msg.recentCardRead),
+          crypto_used_after_card_read: Boolean(msg.cryptoUsedAfterCardRead),
         });
         if (res?.should_block && res?.assessment?.alert) {
           recordTabAlert(tabId, "danger", res.assessment.alert);
+        }
+        sendResponse(res);
+        return;
+      }
+      case "minuki_assess_webrtc": {
+        const res = await assessWebRtc({
+          page_url: msg.pageUrl || senderUrl,
+          ice_urls: Array.isArray(msg.iceUrls) ? msg.iceUrls : [],
+          ice_usernames: Array.isArray(msg.iceUsernames) ? msg.iceUsernames : [],
+          data_channel_payload_len: Number(msg.dataChannelPayloadLen || 0),
+        });
+        if (res?.should_block && res?.alert) {
+          recordTabAlert(tabId, "danger", res.alert);
+        }
+        sendResponse(res);
+        return;
+      }
+      case "minuki_assess_card_reader": {
+        const res = await assessCardReader({
+          page_url: msg.pageUrl || senderUrl,
+          script_url: String(msg.scriptUrl || ""),
+        });
+        if (res?.suspicious && res?.alert) {
+          recordTabAlert(tabId, "danger", res.alert);
         }
         sendResponse(res);
         return;
