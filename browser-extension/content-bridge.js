@@ -8,7 +8,10 @@
   let resEventName = null;
   let sensitivePage = false;
   let fakeCaptchaWarned = false;
+  let iframeSwapWarned = false;
   let activeBannerHost = null;
+  const displayedAlertKeys = new Set();
+  const displayedAlerts = [];
 
   function replyToMain(id, payload) {
     if (!resEventName || !id) return;
@@ -50,18 +53,53 @@
         return;
       }
 
-      if (action === "assess_checkout") {
+      if (action === "assess_checkout" || action === "assess_checkout_notify") {
         const res = await ext.runtime.sendMessage({
           type: "minuki_assess_checkout",
           pageUrl: payload?.pageUrl || location.href,
           destinationUrl: payload?.destinationUrl || "",
           payload: payload?.payload || "",
           cardDigits: payload?.cardDigits || [],
+          recentCardRead: Boolean(payload?.recentCardRead),
+          cryptoUsedAfterCardRead: Boolean(payload?.cryptoUsedAfterCardRead),
         });
         if (res?.should_block && res?.assessment?.alert) {
           showBanner("danger", res.assessment.alert);
         }
         replyToMain(id, res);
+        return;
+      }
+
+      if (action === "webrtc_blocked_sync") {
+        const res = await ext.runtime.sendMessage({
+          type: "minuki_assess_webrtc",
+          pageUrl: payload?.pageUrl || location.href,
+          iceUrls: payload?.iceUrls || [],
+          iceUsernames: payload?.iceUsernames || [],
+          dataChannelPayloadLen: payload?.dataChannelPayloadLen || 0,
+        });
+        showBanner(
+          "danger",
+          res?.alert || {
+            title: "Blocked a hidden WebRTC credit card skimmer on this page",
+            summary:
+              "A script on this checkout tried to open a hidden WebRTC channel while payment card fields were active.",
+            action: "Do not complete checkout here. Close this tab or use PayPal/Apple Pay.",
+            technical_detail: "webrtc_blocked=true",
+          }
+        );
+        return;
+      }
+
+      if (action === "card_reader_detected") {
+        const res = await ext.runtime.sendMessage({
+          type: "minuki_assess_card_reader",
+          pageUrl: payload?.pageUrl || location.href,
+          scriptUrl: payload?.scriptUrl || "",
+        });
+        if (res?.suspicious && res?.alert) {
+          showBanner("danger", res.alert);
+        }
         return;
       }
 
@@ -117,6 +155,16 @@
     // Only render banner in the top-level document (or fallback to current frame if top is cross-origin).
     if (window.top !== window) return;
 
+    // Accumulate multiple distinct skimmer alerts on the same checkout (e.g. dual-skimmer infections!)
+    const key = `${alert?.title || ""}|${alert?.technical_detail || ""}`;
+    if (!displayedAlertKeys.has(key)) {
+      displayedAlertKeys.add(key);
+      displayedAlerts.push({ severity, alert });
+    }
+    const effectiveDanger = displayedAlerts.some((x) => x.severity === "danger");
+    const primary = displayedAlerts[0]?.alert || alert;
+    const extraCount = displayedAlerts.length - 1;
+
     if (activeBannerHost) {
       try {
         activeBannerHost.remove();
@@ -131,10 +179,15 @@
       "position:fixed!important;top:0!important;left:0!important;right:0!important;z-index:2147483647!important;margin:0!important;padding:0!important;all:initial;";
     const shadow = host.attachShadow({ mode: "closed" });
 
-    const isDanger = severity === "danger";
+    const isDanger = effectiveDanger;
     const bg = isDanger ? "#991b1b" : "#92400e";
     const border = isDanger ? "#fca5a5" : "#fcd34d";
-    const badgeText = isDanger ? "MINUKI SHIELD · BLOCKED" : "MINUKI SHIELD · CAUTION";
+    const badgeText =
+      extraCount > 0
+        ? `MINUKI SHIELD · ${displayedAlerts.length} SEPARATE THREATS BLOCKED`
+        : isDanger
+        ? "MINUKI SHIELD · BLOCKED"
+        : "MINUKI SHIELD · CAUTION";
 
     const style = document.createElement("style");
     style.textContent = `
@@ -242,27 +295,34 @@
 
     const title = document.createElement("div");
     title.className = "title";
-    title.textContent = alert.title || "Minuki Security Alert";
+    title.textContent = primary.title || "Minuki Security Alert";
 
     const summary = document.createElement("p");
     summary.className = "body";
-    summary.textContent = alert.summary || "";
+    summary.textContent =
+      extraCount > 0
+        ? `${primary.summary || ""} (+ ${extraCount} additional suspicious script(s) detected on this same checkout.)`
+        : primary.summary || "";
 
     const actionEl = document.createElement("p");
     actionEl.className = "action";
-    actionEl.textContent = alert.action || "";
+    actionEl.textContent = primary.action || "";
 
     inner.appendChild(top);
     inner.appendChild(title);
     inner.appendChild(summary);
-    if (alert.action) inner.appendChild(actionEl);
+    if (primary.action) inner.appendChild(actionEl);
 
-    if (alert.technical_detail) {
+    const allTech = displayedAlerts
+      .map((x) => x.alert?.technical_detail)
+      .filter(Boolean)
+      .join(" | ");
+    if (allTech) {
       const details = document.createElement("details");
       const sum = document.createElement("summary");
       sum.textContent = "Show technical details";
       const code = document.createElement("code");
-      code.textContent = alert.technical_detail;
+      code.textContent = allTech;
       details.appendChild(sum);
       details.appendChild(code);
       inner.appendChild(details);
@@ -296,12 +356,58 @@
       scanTimer = null;
       if (!document.body) return;
 
-      // 1. Check whether checkout card fields exist on this page.
-      if (!sensitivePage) {
-        const ccField = document.querySelector(
-          'input[autocomplete*="cc-number"], input[autocomplete*="cc-csc"], input[name*="cardnumber" i], input[id*="cardnumber" i]'
-        );
-        if (ccField) sensitivePage = true;
+      // 1. Check whether checkout card fields exist on this page (and detect Payhijack/CompatSkim
+      //    fake payment form overlay swapping a hidden legitimate Stripe/Adyen/Braintree iframe).
+      const ccField = document.querySelector(
+        'input[autocomplete*="cc-number"], input[autocomplete*="cc-csc"], input[name*="cardnumber" i], input[id*="cardnumber" i]'
+      );
+      if (ccField) {
+        sensitivePage = true;
+        if (!iframeSwapWarned && window.top === window) {
+          const LEGIT_PAYMENT_IFRAME_HOSTS = new Set([
+            "js.stripe.com",
+            "checkoutshopper-live.adyen.com",
+            "assets.braintreegateway.com",
+          ]);
+          const iframes = document.querySelectorAll("iframe[src]");
+          for (const frame of iframes) {
+            const rawSrc = String(frame.getAttribute("src") || "");
+            let parsed = null;
+            try {
+              parsed = new URL(rawSrc, location.href);
+            } catch {
+              continue;
+            }
+            const host = parsed.hostname.toLowerCase();
+            const isLegitPayFrame =
+              (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+              (LEGIT_PAYMENT_IFRAME_HOSTS.has(host) ||
+                ((host === "paypal.com" || host.endsWith(".paypal.com")) &&
+                  parsed.pathname.toLowerCase().startsWith("/smart/buttons")));
+            if (isLegitPayFrame) {
+              const cs = getComputedStyle(frame);
+              const hidden =
+                cs.display === "none" ||
+                cs.visibility === "hidden" ||
+                Number(cs.opacity) === 0 ||
+                (frame.offsetWidth === 0 && frame.offsetHeight === 0);
+              if (hidden) {
+                iframeSwapWarned = true;
+                showBanner("danger", {
+                  title: "Warning — Hidden payment form swap detected on this checkout",
+                  summary:
+                    "This page hid its real payment provider frame and placed a separate credit card form on top — a classic credit card skimmer trick.",
+                  action: "Do not enter your card number here. Close this tab or call the store.",
+                  technical_detail: `hidden_payment_iframe=${parsed.origin}${parsed.pathname}`.slice(
+                    0,
+                    120
+                  ),
+                });
+                break;
+              }
+            }
+          }
+        }
       }
 
       // 2. Fake-CAPTCHA overlay check (catches ClickFix BEFORE user clicks Copy).

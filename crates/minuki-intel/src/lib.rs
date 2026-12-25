@@ -30,13 +30,14 @@ pub use blocklist::{
 };
 pub use clickfix::{
     CardLeakEncoding, ClipboardAssessment, ClipboardVerdict, ScriptAssessment,
-    inspect_checkout_script, inspect_clipboard_text, inspect_fake_captcha_dom, luhn_valid,
-    payload_contains_card,
+    inspect_checkout_script, inspect_clipboard_text, inspect_fake_captcha_dom,
+    is_high_entropy_ciphertext_blob, luhn_valid, payload_contains_card,
 };
 pub use reputation::{
-    CheckoutAssessment, CheckoutVerdict, NavigationAssessment, NavigationVerdict, PaymentAllowlist,
-    PlainAlert, assess_checkout_destination, assess_navigation_url, default_brand_engine,
-    default_link_lists,
+    CardReaderAssessment, CheckoutAssessment, CheckoutVerdict, NavigationAssessment,
+    NavigationVerdict, PaymentAllowlist, PlainAlert, WebRtcAssessment, assess_card_reader_script,
+    assess_checkout_destination, assess_navigation_url, assess_webrtc_checkout,
+    default_brand_engine, default_link_lists, is_blockchain_skimmer_rpc,
 };
 
 static EMBEDDED_PSL_GZ: &[u8] = include_bytes!("../data/public_suffix_list.dat.gz");

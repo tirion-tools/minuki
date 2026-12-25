@@ -268,8 +268,11 @@ pub struct ScriptAssessment {
     pub reasons: Vec<String>,
 }
 
-/// Detect obfuscated Magecart-style checkout skimmer scripts combining JS deobfuscation
-/// (`atob`/`fromCharCode`/hex arrays/XOR) with form/card scraping AND an outbound network sink.
+/// Detect obfuscated Magecart-style checkout skimmer scripts including modern 2026 crews:
+/// - Classic obfuscated card scrapers (`fromCharCode` / `atob` / hex arrays + inputs + HTTP sink)
+/// - WebRTC skimmers (`KghRtc` / `RTCGnaw`: `RTCPeerConnection` / `createDataChannel` / `turn:` on checkouts)
+/// - Blockchain smart-contract loaders (`RTCGnaw`: `eth_call` / BNB / Sepolia / Polygon RPC + `eval`/`Function`)
+/// - Encrypted card harvesters (`CompatSkim` / `Payhijack`: `crypto.subtle` / RSA / AES + card inputs)
 pub fn inspect_checkout_script(script_body: &str) -> ScriptAssessment {
     let lower = truncate_utf8(script_body, MAX_SCRIPT_BYTES).to_ascii_lowercase();
     let mut reasons = Vec::new();
@@ -298,8 +301,39 @@ pub fn inspect_checkout_script(script_body: &str) -> ScriptAssessment {
         || lower.contains("xmlhttprequest")
         || lower.contains("sendbeacon(")
         || lower.contains("new image(")
-        || lower.contains("new websocket(");
+        || lower.contains("new websocket(")
+        || lower.contains("new eventsource(")
+        || lower.contains("rtcpeerconnection");
 
+    let has_webrtc = lower.contains("rtcpeerconnection")
+        || lower.contains("createdatachannel")
+        || (lower.contains("iceservers") && (lower.contains("turn:") || lower.contains("stun:")));
+
+    let has_blockchain_rpc = lower.contains("eth_call")
+        || lower.contains("eth_getstorageat")
+        || lower.contains("bsc-dataseed")
+        || lower.contains("polygon-rpc")
+        || lower.contains("sepolia");
+
+    let has_crypto_api = lower.contains("crypto.subtle")
+        || lower.contains("subtle.encrypt")
+        || lower.contains("rsa-oaep")
+        || lower.contains("aes-gcm");
+
+    if has_webrtc && (has_card_scraping || has_obfuscation || lower.contains("turn:")) {
+        reasons.push("webrtc_checkout_skimmer_pattern".to_string());
+    }
+    if has_blockchain_rpc
+        && (has_obfuscation
+            || lower.contains("eval(")
+            || lower.contains("new function")
+            || lower.contains("document.createelement"))
+    {
+        reasons.push("blockchain_smart_contract_skimmer_loader".to_string());
+    }
+    if has_crypto_api && has_card_scraping && has_exfil_sink {
+        reasons.push("encrypted_card_harvester_pattern".to_string());
+    }
     if has_obfuscation && has_card_scraping && has_exfil_sink {
         reasons.push("obfuscated_card_scraper_with_exfil".to_string());
     } else if has_obfuscation && has_exfil_sink && lower.contains("document.cookie") {
@@ -310,6 +344,62 @@ pub fn inspect_checkout_script(script_body: &str) -> ScriptAssessment {
         suspicious: !reasons.is_empty(),
         reasons,
     }
+}
+
+/// Detect whether a checkout POST/Beacon/WebSocket payload contains a high-entropy encrypted or
+/// Base64/hex-encoded ciphertext blob (>= 64 chars) characteristic of encrypted card skimmers
+/// (`CompatSkim` / `Payhijack` / `HexMage` / `VaultSkim` using RSA/AES/XOR).
+pub fn is_high_entropy_ciphertext_blob(payload: &str) -> bool {
+    let bounded = truncate_utf8(payload, 65_536);
+    for raw_tok in bounded.split(|c: char| {
+        !(c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' || c == '-' || c == '_')
+    }) {
+        let tok = raw_tok
+            .split_once('=')
+            .map(|(_, v)| v)
+            .unwrap_or(raw_tok)
+            .trim_end_matches('=');
+        if tok.len() < 64 {
+            continue;
+        }
+        // Check pure hex blob (>= 64 hex chars = >= 32 bytes ciphertext)
+        let is_hex = tok.len() >= 64
+            && tok.len() % 2 == 0
+            && tok.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_hex && shannon_entropy(tok.as_bytes()) >= 3.4 {
+            return true;
+        }
+        // Check Base64 / URL-safe Base64 high-entropy ciphertext blob (>= 64 chars = >= 48 bytes)
+        let is_b64_chars = tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_'));
+        let has_mixed_case =
+            tok.bytes().any(|b| b.is_ascii_uppercase()) && tok.bytes().any(|b| b.is_ascii_lowercase());
+        let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+        if is_b64_chars && has_mixed_case && has_digit && shannon_entropy(tok.as_bytes()) >= 4.4 {
+            return true;
+        }
+    }
+    false
+}
+
+fn shannon_entropy(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut ent = 0.0f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = c as f64 / len;
+            ent -= p * p.log2();
+        }
+    }
+    ent
 }
 
 fn unfold_obfuscated_command(input: &str) -> String {

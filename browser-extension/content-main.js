@@ -39,6 +39,19 @@
   const nativeXhrOpen = XMLHttpRequest.prototype.open;
   const nativeXhrSend = XMLHttpRequest.prototype.send;
   const nativeWsSend = typeof WebSocket !== "undefined" ? WebSocket.prototype.send : null;
+  const NativeEventSource = typeof EventSource !== "undefined" ? EventSource : null;
+  const NativeRTCPeerConnection =
+    typeof RTCPeerConnection !== "undefined"
+      ? RTCPeerConnection
+      : typeof webkitRTCPeerConnection !== "undefined"
+      ? webkitRTCPeerConnection
+      : null;
+  const nativeRtcDcSend =
+    typeof RTCDataChannel !== "undefined" ? RTCDataChannel.prototype.send : null;
+  const nativeSubtleEncrypt =
+    globalThis.crypto?.subtle?.encrypt
+      ? globalThis.crypto.subtle.encrypt.bind(globalThis.crypto.subtle)
+      : null;
   const nativeFormSubmit = HTMLFormElement.prototype.submit;
   const nativeWriteText =
     navigator?.clipboard?.writeText ? navigator.clipboard.writeText.bind(navigator.clipboard) : null;
@@ -202,7 +215,91 @@
   // Closure-private volatile RAM store of Luhn-valid card digits entered on this page.
   // NEVER persisted, NEVER logged, wiped immediately on pagehide/beforeunload.
   const activeCards = new Set();
+  const ccInputs = new WeakSet();
+  const alertedCardReaders = new Set();
   let sensitiveFormMode = false;
+  let lastCardReadMs = 0;
+  let lastCryptoAfterCardMs = 0;
+
+  // Detect `RTCGnaw`-style blockchain smart-contract RPCs on checkout pages synchronously.
+  function isBlockchainRpcSync(destUrlStr, payloadStr) {
+    const pLower = String(payloadStr || "").toLowerCase();
+    if (
+      pLower.includes('"eth_call"') ||
+      pLower.includes('"eth_getstorageat"') ||
+      pLower.includes('"eth_getcode"')
+    ) {
+      return true;
+    }
+    try {
+      const h = new NativeURL(destUrlStr, location.href).hostname.toLowerCase();
+      return /(bsc-dataseed|binance\.org|sepolia|polygon-rpc|infura\.io|alchemy\.com|ankr\.com|llamarpc\.com|publicnode\.com|cloudflare-eth\.com|quicknode\.pro|drpc\.org|flashbots\.net)/.test(
+        h
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function extractExternalCallerFromStack(stackStr) {
+    if (!stackStr) return null;
+    const matches = stackStr.match(/https?:\/\/[^\s)\]:]+/g);
+    if (!matches) return null;
+    for (const raw of matches) {
+      const clean = raw.replace(/:\d+:\d+$/, "");
+      if (!isAllowedDestinationSync(clean)) {
+        return clean;
+      }
+    }
+    return null;
+  }
+
+  // Wrap `HTMLInputElement.prototype.value` getter to detect untrusted third-party scripts
+  // (`jsDelivr`, chat/accessibility widgets, `CompatSkim`/`Payhijack`/`ChatSDK`) reading
+  // credit card numbers BEFORE they encrypt or exfiltrate them!
+  const inputValueDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  if (inputValueDesc && inputValueDesc.get && inputValueDesc.set) {
+    try {
+      Object.defineProperty(HTMLInputElement.prototype, "value", {
+        configurable: true,
+        enumerable: inputValueDesc.enumerable,
+        get() {
+          const val = inputValueDesc.get.call(this);
+          if (sensitiveFormMode && ccInputs.has(this) && activeCards.size > 0) {
+            lastCardReadMs = Date.now();
+            const caller = extractExternalCallerFromStack(new Error().stack || "");
+            if (caller && !alertedCardReaders.has(caller)) {
+              alertedCardReaders.add(caller);
+              notifyBridge("card_reader_detected", {
+                pageUrl: location.href,
+                scriptUrl: caller,
+              });
+            }
+          }
+          return val;
+        },
+        set(v) {
+          return inputValueDesc.set.call(this, v);
+        },
+      });
+    } catch {
+      // ignore if frozen
+    }
+  }
+
+  // Correlate `crypto.subtle.encrypt` invoked right after reading a card input (`CompatSkim`/`Payhijack`).
+  if (nativeSubtleEncrypt && globalThis.crypto?.subtle) {
+    try {
+      globalThis.crypto.subtle.encrypt = function minukiSubtleEncrypt(...args) {
+        if (sensitiveFormMode && Date.now() - lastCardReadMs <= 3000) {
+          lastCryptoAfterCardMs = Date.now();
+        }
+        return nativeSubtleEncrypt(...args);
+      };
+    } catch {
+      // ignore
+    }
+  }
 
   // Curated synchronous payment-processor allowlist (mirrors crates/minuki-intel/src/reputation.rs).
   const PAYMENT_PROCESSORS = new Set([
@@ -347,11 +444,13 @@
       const nameId = `${el.name || ""} ${el.id || ""}`.toLowerCase();
       if (ac.includes("cc-") || /(card|ccnum|cvv|cvc)/.test(nameId)) {
         sensitiveFormMode = true;
+        if (el.tagName === "INPUT") ccInputs.add(el);
       }
-      const val = String(el.value || "");
+      const val = String(inputValueDesc?.get && el.tagName === "INPUT" ? inputValueDesc.get.call(el) : el.value || "");
       const digits = val.replace(/\D/g, "");
       if (digits.length >= 13 && digits.length <= 19 && luhnValid(digits)) {
         sensitiveFormMode = true;
+        if (el.tagName === "INPUT") ccInputs.add(el);
         activeCards.add(digits);
         notifyBridge("sensitive_form_active", { pageUrl: location.href });
       }
@@ -362,14 +461,17 @@
   // Wipe volatile card memory immediately when leaving the page.
   nativeAddListener.call(window, "pagehide", () => {
     activeCards.clear();
+    alertedCardReaders.clear();
     sensitiveFormMode = false;
+    lastCardReadMs = 0;
+    lastCryptoAfterCardMs = 0;
   });
 
   // 1. Wrap `window.fetch`
   if (nativeFetch) {
     globalThis.fetch = async function minukiFetch(input, init) {
       const urlStr = typeof input === "string" ? input : input?.url || "";
-      if (sensitiveFormMode && activeCards.size > 0 && urlStr && !isAllowedDestinationSync(urlStr)) {
+      if (sensitiveFormMode && urlStr && !isAllowedDestinationSync(urlStr)) {
         let bodyStr = serializeBody(init?.body);
         if (!bodyStr && typeof Request !== "undefined" && input instanceof Request) {
           try {
@@ -379,23 +481,41 @@
           }
         }
         const combined = `${urlStr}\n${bodyStr}`;
-        if (payloadLeaksCardSync(combined)) {
+        // Block `RTCGnaw`-style blockchain smart-contract RPCs immediately on checkout pages
+        if (isBlockchainRpcSync(urlStr, bodyStr)) {
+          notifyBridge("assess_checkout_notify", {
+            pageUrl: location.href,
+            destinationUrl: new NativeURL(urlStr, location.href).href,
+            payload: combined.slice(0, 8192),
+            cardDigits: [],
+            recentCardRead: true,
+            cryptoUsedAfterCardRead: false,
+          });
+          throw new TypeError("Blocked by Minuki Browser Shield (blockchain skimmer RPC)");
+        }
+        if (activeCards.size > 0 && payloadLeaksCardSync(combined)) {
           reportBlockedSkimmer(urlStr, combined);
           throw new TypeError("Blocked by Minuki Browser Shield");
         }
-        // Also ask full Rust Wasm engine (handles base64-encoded JSON payloads + signed blocklist).
-        const wasmVerdict = await askBridge(
-          "assess_checkout",
-          {
-            pageUrl: location.href,
-            destinationUrl: new NativeURL(urlStr, location.href).href,
-            payload: combined.slice(0, 65536),
-            cardDigits: Array.from(activeCards),
-          },
-          350
-        );
-        if (wasmVerdict && wasmVerdict.should_block) {
-          throw new TypeError("Blocked by Minuki Browser Shield");
+        const now = Date.now();
+        const recentCardRead = now - lastCardReadMs <= 3000;
+        const cryptoUsedAfterCardRead = now - lastCryptoAfterCardMs <= 3000;
+        if (activeCards.size > 0 || recentCardRead) {
+          const wasmVerdict = await askBridge(
+            "assess_checkout",
+            {
+              pageUrl: location.href,
+              destinationUrl: new NativeURL(urlStr, location.href).href,
+              payload: combined.slice(0, 65536),
+              cardDigits: Array.from(activeCards),
+              recentCardRead,
+              cryptoUsedAfterCardRead,
+            },
+            350
+          );
+          if (wasmVerdict && wasmVerdict.should_block) {
+            throw new TypeError("Blocked by Minuki Browser Shield");
+          }
         }
       }
       return nativeFetch(input, init);
@@ -481,6 +601,88 @@
         return imgSrcDesc.set.call(this, val);
       },
     });
+  }
+
+  // 7. Wrap `RTCPeerConnection` & `RTCDataChannel.prototype.send` (`KghRtc` / `QuickFetch` / `RTCGnaw` WebRTC skimmers!)
+  // Legitimate credit-card checkouts never open peer-to-peer WebRTC channels while card fields are active.
+  if (NativeRTCPeerConnection) {
+    const WrappedRTC = function minukiRTCPeerConnection(config, constraints) {
+      if (sensitiveFormMode) {
+        const iceUrls = [];
+        const iceUsernames = [];
+        const servers = Array.isArray(config?.iceServers) ? config.iceServers : [];
+        for (const s of servers) {
+          if (typeof s?.urls === "string") iceUrls.push(s.urls);
+          else if (Array.isArray(s?.urls)) iceUrls.push(...s.urls.map(String));
+          if (typeof s?.username === "string" && s.username.length > 0) {
+            iceUsernames.push(s.username);
+          }
+        }
+        notifyBridge("webrtc_blocked_sync", {
+          pageUrl: location.href,
+          iceUrls,
+          iceUsernames,
+          dataChannelPayloadLen: 0,
+        });
+        throw new DOMException(
+          "WebRTC blocked on payment checkout by Minuki Browser Shield",
+          "SecurityError"
+        );
+      }
+      return new NativeRTCPeerConnection(config, constraints);
+    };
+    WrappedRTC.prototype = NativeRTCPeerConnection.prototype;
+    try {
+      Object.defineProperty(globalThis, "RTCPeerConnection", {
+        value: WrappedRTC,
+        configurable: false,
+        writable: false,
+      });
+      if ("webkitRTCPeerConnection" in globalThis) {
+        Object.defineProperty(globalThis, "webkitRTCPeerConnection", {
+          value: WrappedRTC,
+          configurable: false,
+          writable: false,
+        });
+      }
+    } catch {
+      // fallback if non-configurable
+    }
+  }
+
+  if (nativeRtcDcSend && typeof RTCDataChannel !== "undefined") {
+    RTCDataChannel.prototype.send = function minukiRtcDataChannelSend(data) {
+      if (sensitiveFormMode) {
+        const body = serializeBody(data);
+        notifyBridge("webrtc_blocked_sync", {
+          pageUrl: location.href,
+          iceUrls: [],
+          iceUsernames: [],
+          dataChannelPayloadLen: body.length,
+        });
+        throw new DOMException(
+          "RTCDataChannel exfiltration blocked on payment checkout by Minuki Browser Shield",
+          "SecurityError"
+        );
+      }
+      return nativeRtcDcSend.call(this, data);
+    };
+  }
+
+  // 8. Wrap `EventSource` (SSE exfiltration sink on checkout pages)
+  if (NativeEventSource) {
+    const WrappedES = function minukiEventSource(url, opts) {
+      const urlStr = String(url || "");
+      if (sensitiveFormMode && activeCards.size > 0 && urlStr && !isAllowedDestinationSync(urlStr)) {
+        if (payloadLeaksCardSync(urlStr)) {
+          reportBlockedSkimmer(urlStr, urlStr);
+          throw new TypeError("Blocked by Minuki Browser Shield");
+        }
+      }
+      return new NativeEventSource(url, opts);
+    };
+    WrappedES.prototype = NativeEventSource.prototype;
+    globalThis.EventSource = WrappedES;
   }
 
   // Keep reference to nativeExecCommand alive for future hardening hooks.

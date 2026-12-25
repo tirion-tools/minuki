@@ -9,9 +9,10 @@ use std::cell::RefCell;
 
 use minuki_intel::{
     Blocklist, CardLeakEncoding, CheckoutAssessment, CheckoutVerdict, LinkLists, LookalikeEngine,
-    PaymentAllowlist, assess_checkout_destination, assess_navigation_url, default_brand_engine,
-    default_link_lists, embedded_psl, inspect_checkout_script, inspect_clipboard_text,
-    inspect_fake_captcha_dom, luhn_valid, payload_contains_card,
+    PaymentAllowlist, PlainAlert, assess_card_reader_script, assess_checkout_destination,
+    assess_navigation_url, assess_webrtc_checkout, default_brand_engine, default_link_lists,
+    embedded_psl, inspect_checkout_script, inspect_clipboard_text, inspect_fake_captcha_dom,
+    is_blockchain_skimmer_rpc, is_high_entropy_ciphertext_blob, luhn_valid, payload_contains_card,
 };
 use serde::{Deserialize, Serialize};
 
@@ -168,16 +169,26 @@ struct CheckoutCheckInput {
     payload: String,
     #[serde(default)]
     card_digits: Vec<String>,
+    /// True if a script read a credit-card `<input>.value` within the last 3 seconds
+    /// (catches RSA/AES-encrypted skimmers like `CompatSkim`/`Payhijack`).
+    #[serde(default)]
+    recent_card_read: bool,
+    /// True if `crypto.subtle.encrypt` was invoked right after a card input read.
+    #[serde(default)]
+    crypto_used_after_card_read: bool,
 }
 
 #[derive(Serialize)]
 struct CheckoutCheckOutput {
     should_block: bool,
     card_leak_encoding: Option<CardLeakEncoding>,
+    blockchain_rpc_blocked: bool,
+    encrypted_exfil_suspected: bool,
     assessment: CheckoutAssessment,
 }
 
-/// Evaluate an outbound checkout transfer (`page_url`, `destination_url`, `payload`, `card_digits`).
+/// Evaluate an outbound checkout transfer (`page_url`, `destination_url`, `payload`, `card_digits`,
+/// `recent_card_read`, `crypto_used_after_card_read`).
 /// `card_digits` is inspected purely in volatile memory and never echoed in the output.
 ///
 /// # Safety
@@ -191,7 +202,7 @@ pub unsafe extern "C" fn minuki_assess_checkout(ptr: *const u8, len: usize) -> u
     let psl = embedded_psl();
     STATE.with(|s| {
         let mut st = s.borrow_mut();
-        let assessment = assess_checkout_destination(
+        let mut assessment = assess_checkout_destination(
             &input.page_url,
             &input.destination_url,
             &st.blocklist,
@@ -204,18 +215,128 @@ pub unsafe extern "C" fn minuki_assess_checkout(ptr: *const u8, len: usize) -> u
             .iter()
             .find_map(|card| payload_contains_card(&input.payload, card));
 
+        // Detect `RTCGnaw`-style blockchain smart-contract skimmer RPC calls on checkout pages
+        let blockchain_rpc_blocked = matches!(
+            assessment.verdict,
+            CheckoutVerdict::UnrecognizedThirdParty | CheckoutVerdict::Block
+        ) && is_blockchain_skimmer_rpc(&input.destination_url, &input.payload);
+
+        if blockchain_rpc_blocked {
+            assessment.verdict = CheckoutVerdict::Block;
+            assessment.suspicious_skimmer_domain = true;
+            assessment.alert = Some(PlainAlert {
+                title: "Blocked a hidden blockchain-backed skimmer on this checkout".to_string(),
+                summary: format!(
+                    "A script on this checkout tried to contact a blockchain RPC node ({}) to load or send hidden skimmer code.",
+                    assessment.destination_host
+                ),
+                action: "Do not enter your payment card here. Close this tab or call the store.".to_string(),
+                technical_detail: format!(
+                    "page_etld1={} blockchain_rpc_host={}",
+                    assessment.page_registrable, assessment.destination_host
+                ),
+            });
+        }
+
+        // Detect encrypted card exfiltration (`CompatSkim`/`Payhijack`/`HexMage`/`VaultSkim`):
+        // unrecognized third party receiving a high-entropy ciphertext blob right after card read
+        // or right after `crypto.subtle.encrypt` following card read!
+        let high_entropy = is_high_entropy_ciphertext_blob(&input.payload);
+        let encrypted_exfil_suspected = assessment.verdict
+            == CheckoutVerdict::UnrecognizedThirdParty
+            && ((input.recent_card_read && input.crypto_used_after_card_read)
+                || (input.recent_card_read && high_entropy));
+
+        if encrypted_exfil_suspected && card_leak_encoding.is_none() {
+            assessment.alert = Some(PlainAlert {
+                title: "Blocked a suspected encrypted credit card skimmer on this page".to_string(),
+                summary: format!(
+                    "Right after your card field was read, an unrecognized script tried to send encrypted data to {}, which doesn't belong to this store.",
+                    assessment.destination_host
+                ),
+                action: "Do not complete checkout here. Consider using PayPal/Apple Pay or calling the store.".to_string(),
+                technical_detail: format!(
+                    "page_etld1={} dest_host={} encrypted_exfil=true crypto_used={} high_entropy={high_entropy}",
+                    assessment.page_registrable,
+                    assessment.destination_host,
+                    input.crypto_used_after_card_read
+                ),
+            });
+        }
+
         let should_block = match assessment.verdict {
             CheckoutVerdict::Block => true,
-            CheckoutVerdict::UnrecognizedThirdParty => card_leak_encoding.is_some(),
+            CheckoutVerdict::UnrecognizedThirdParty => {
+                card_leak_encoding.is_some() || encrypted_exfil_suspected
+            }
             CheckoutVerdict::AllowFirstParty | CheckoutVerdict::AllowPaymentProcessor => false,
         };
 
         let out = CheckoutCheckOutput {
             should_block,
             card_leak_encoding,
+            blockchain_rpc_blocked,
+            encrypted_exfil_suspected,
             assessment,
         };
         st.write_json(&out)
+    })
+}
+
+#[derive(Deserialize)]
+struct WebRtcCheckInput {
+    page_url: String,
+    #[serde(default)]
+    ice_urls: Vec<String>,
+    #[serde(default)]
+    ice_usernames: Vec<String>,
+    #[serde(default)]
+    data_channel_payload_len: usize,
+}
+
+/// Evaluate WebRTC (`RTCPeerConnection` / `RTCDataChannel` / STUN/TURN) activity on a checkout page.
+///
+/// # Safety
+/// `ptr..ptr+len` must be valid readable UTF-8 JSON inside Wasm memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn minuki_assess_webrtc(ptr: *const u8, len: usize) -> usize {
+    let raw = unsafe { read_utf8(ptr, len) };
+    let Ok(input) = serde_json::from_str::<WebRtcCheckInput>(raw) else {
+        return STATE.with(|s| s.borrow_mut().write_json(&serde_json::json!({ "should_block": false })));
+    };
+    let psl = embedded_psl();
+    let report = assess_webrtc_checkout(
+        &input.page_url,
+        &input.ice_urls,
+        &input.ice_usernames,
+        input.data_channel_payload_len,
+        psl,
+    );
+    STATE.with(|s| s.borrow_mut().write_json(&report))
+}
+
+#[derive(Deserialize)]
+struct CardReaderInput {
+    page_url: String,
+    script_url: String,
+}
+
+/// Evaluate whether a script URL reading a payment-card `<input>.value` belongs to an untrusted
+/// third party or abused shared CDN (`jsDelivr`, `unpkg`, chat/accessibility widget).
+///
+/// # Safety
+/// `ptr..ptr+len` must be valid readable UTF-8 JSON inside Wasm memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn minuki_assess_card_reader(ptr: *const u8, len: usize) -> usize {
+    let raw = unsafe { read_utf8(ptr, len) };
+    let Ok(input) = serde_json::from_str::<CardReaderInput>(raw) else {
+        return STATE.with(|s| s.borrow_mut().write_json(&serde_json::json!({ "suspicious": false })));
+    };
+    let psl = embedded_psl();
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let report = assess_card_reader_script(&input.page_url, &input.script_url, &st.allowlist, psl);
+        st.write_json(&report)
     })
 }
 
