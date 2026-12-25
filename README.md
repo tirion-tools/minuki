@@ -65,7 +65,7 @@ jobs:
       (github.event_name == 'issues' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     steps:
       - name: Inspect and neutralize ClickFix / malware replies
-        uses: tirion-tools/minuki@v0.4.2
+        uses: tirion-tools/minuki@v0.5.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           dry-run: "true"
@@ -87,7 +87,7 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 | `dry-run` | `"false"` | Report planned actions in the job summary without calling moderation APIs. |
 | `allow-domains` | `""` | Comma- or newline-separated HTTPS addresses for your project's own installer scripts: a domain you own (`mytool.dev`) or a scoped repository path (`raw.githubusercontent.com/acme/tool`, `github.com/acme/tool/releases`). Shared hosts without a path are ignored, as are commit hashes, pull request refs, comment attachments, and HTTP URLs. |
 | `sandbox` | `"true"` | Enable the Tier 2 air-gapped Wasm honey-sandbox (`wasmi` POSIX shell + Boa JS VM) for unresolved dynamic obfuscation (`"false"` runs Tier 1 static analysis only). |
-| `version` | `v0.4.2` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
+| `version` | `v0.5.0` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
 
 ## Outputs
 
@@ -130,15 +130,23 @@ Actor checks run **only** on flagged non-maintainer comments (zero extra API cal
 - **Tested against real GitHub traffic.** Pre-release validation runs across `32,833` real public GitHub comments from two independent GH Archive slices (`2025-01-15-15` and `2025-02-15-15`: `14` High/Critical flags — `11` unverified `raw.githubusercontent.com`/`github.com`/`dl.pipecdn.app` `curl|sh`/`irm|iex` scripts including `1` hidden-window WSL snippet, `2` OS security-weakening commands `xattr`/`DisableRealtimeMonitoring`, and `1` SSH key read), `8,200` metamorphic variation checks (`0` failures), a synthetic obfuscation + WAF matrix (`25/25`), `.example`-sanitized MIT Atomic Red Team templates (`6/6`), `proptest` invariants, and 2,000+ mutated fuzz inputs.
 - **Honest limits.** Stops copy-paste download-and-execute lures, ClickFix bots, and archive-password lures; it does not replace OS sandboxing, antivirus, or patching.
 
-## Local CLI & Desktop Protection
+## Local CLI, Browser Shield & Consumer Desktop Protection
 
-Prebuilt installers and binaries — **Ubuntu `.deb`** (`minuki_<version>_amd64.deb`), **Windows user-scope installer** (`minuki-<version>-windows-x86_64-setup.exe`), and standalone Linux/Windows binaries — are attached to every release with an **Ed25519-signed release manifest**, SHA-256 checksums, and SLSA build provenance attestations.
+Prebuilt installers and binaries — **Ubuntu `.deb`** (`minuki_<version>_amd64.deb`), **Windows user-scope installer** (`minuki-<version>-windows-x86_64-setup.exe`), **MV3 Browser Shield zip** (`minuki-browser-shield-v<version>.zip` for Chrome, Edge, Brave, Firefox, and Safari macOS/iOS), and standalone Linux/Windows binaries — are attached to every release with an **Ed25519-signed release manifest**, SHA-256 checksums, and SLSA build provenance attestations.
+
+Included Consumer Shield pillars:
+- **`minuki-guard`** — Offline clipboard & shell Enter-key ClickFix protection (with OS self-defense).
+- **`browser-extension/` (`minuki-wasm-browser`)** — Portable MV3 extension built on pure-Rust WebAssembly + `tirion-tools/libmaillookalike v0.2.0` (Checkout Magecart credit-card skimmer blocking, Fake-CAPTCHA / ClickFix guard, Chromium 156 IDN spoof & brand lookalike checks, signed `TBLK\x01` offline blocklist).
+- **`minuki-vault`** — Canary credential tripwires, real browser/SSH vault protection, process-attributed endpoint egress correlation (zero router access, zero kernel driver), honest 3-step recovery playbook, and anti-brick containment.
+- **`minuki-radar`** — Unprivileged home device fingerprinter (PC OS/browsers, router Dropbear/OpenSSH/`dnsmasq`/UPnP port-forwards, passive mDNS Apple/IoT, RTSP cameras) matched against a 6-hourly Ed25519-signed consumer advisory feed.
+- **`minuki-desktop`** — Calm plain-English loopback-authenticated 4-pillar dashboard (`127.0.0.1`, 256-bit session token, zero Electron bloat) + `minuki-selfdefense` anti-tamper protection.
 
 ```bash
-# Ubuntu / Debian (.deb)
-sudo apt install ./minuki_0.4.2_amd64.deb
-systemctl --user enable --now minuki-guard.service minuki-update.timer
+# Ubuntu / Debian (.deb — bundles all 5 binaries + auto-resurrecting systemd units)
+sudo apt install ./minuki_0.5.0_amd64.deb
+systemctl --user enable --now minuki-guard.service minuki-vault.service minuki-radar.timer minuki-update.timer
 minuki install-hooks --bin /usr/bin/minuki
+minuki-desktop   # open the calm plain-English dashboard
 
 # Check for or apply cryptographically signed updates anytime
 minuki update --check
