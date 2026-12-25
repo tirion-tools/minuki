@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Minuki Consumer Shield</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0b1120;
+      color: #f1f5f9;
+      line-height: 1.5;
+    }
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 32px 20px 48px;
+    }
+    .hero {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      background: #111c33;
+      border: 1px solid #1e293b;
+      border-radius: 14px;
+      padding: 20px 24px;
+      margin-bottom: 20px;
+    }
+    .hero-left { display: flex; align-items: center; gap: 14px; }
+    .dot {
+      width: 18px; height: 18px; border-radius: 50%; flex-shrink: 0;
+      background: #22c55e;
+      box-shadow: 0 0 12px rgba(34, 197, 94, 0.55);
+    }
+    .dot.yellow { background: #f59e0b; box-shadow: 0 0 12px rgba(245, 158, 11, 0.55); }
+    .dot.red { background: #ef4444; box-shadow: 0 0 12px rgba(239, 68, 68, 0.55); }
+    h1 { margin: 0; font-size: 22px; }
+    .sub { color: #94a3b8; font-size: 13px; margin-top: 2px; }
+    button {
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 16px;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover { background: #1d4ed8; }
+    button:disabled { opacity: 0.6; cursor: default; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      background: #111c33;
+      border: 1px solid #1e293b;
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .row-title { font-weight: 700; font-size: 15px; }
+    .row-desc { color: #94a3b8; font-size: 13px; margin-top: 2px; }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .pill.green { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+    .pill.yellow { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+    .pill.red { background: rgba(239, 68, 68, 0.20); color: #fca5a5; }
+    .section-title {
+      font-size: 14px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #94a3b8;
+      margin: 22px 0 10px;
+    }
+    .card {
+      background: #111c33;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin-bottom: 12px;
+    }
+    .card.urgent { border-color: #ef4444; background: #261019; }
+    .card h3 { margin: 0 0 6px; font-size: 15px; }
+    .card p { margin: 0 0 8px; font-size: 13px; color: #e2e8f0; }
+    .card ol { margin: 6px 0 8px 20px; padding: 0; font-size: 13px; }
+    .card li { margin-bottom: 4px; }
+    details { margin-top: 8px; font-size: 12px; color: #94a3b8; }
+    code {
+      display: inline-block;
+      margin-top: 4px;
+      background: rgba(0, 0, 0, 0.35);
+      padding: 4px 6px;
+      border-radius: 5px;
+      word-break: break-all;
+    }
+    .foot {
+      margin-top: 28px;
+      font-size: 12px;
+      color: #64748b;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="hero">
+      <div class="hero-left">
+        <div id="overallDot" class="dot"></div>
+        <div>
+          <h1 id="headline">Checking protection...</h1>
+          <div id="subtitle" class="sub">100% local · Self-defense tamper lock active</div>
+        </div>
+      </div>
+      <button id="rescanBtn">Check Home &amp; Updates Now</button>
+    </div>
+
+    <div id="pillars" class="grid"></div>
+
+    <div id="recoveryWrap" style="display:none;">
+      <div class="section-title">Account Safety Recovery Checklist</div>
+      <div id="recoveryList"></div>
+    </div>
+
+    <div id="actionsWrap" style="display:none;">
+      <div class="section-title">Items Needing Attention</div>
+      <div id="actionsList"></div>
+    </div>
+
+    <div class="foot">
+      Minuki Consumer Shield · Zero accounts · Zero cloud telemetry · Open source (GPLv3)
+    </div>
+  </main>
+
+  <script>
+    const token = new URLSearchParams(location.hash.replace(/^#/, "")).get("token") || "";
+
+    function esc(s) {
+      const d = document.createElement("div");
+      d.textContent = String(s ?? "");
+      return d.innerHTML;
+    }
+
+    function render(data) {
+      const dot = document.getElementById("overallDot");
+      dot.className = "dot " + (data.overall_color || "green");
+      document.getElementById("headline").textContent = data.overall_headline || "You're protected";
+      document.getElementById("subtitle").textContent =
+        `100% local · Guarding ${data.real_vaults_guarded} login/key store(s) · Tamper lock ${data.tamper_lock_active ? "On" : "Off"}`;
+
+      const pEl = document.getElementById("pillars");
+      pEl.innerHTML = (data.pillars || []).map(p => `
+        <div class="row">
+          <div>
+            <div class="row-title">${esc(p.name)}</div>
+            <div class="row-desc">${esc(p.plain_summary)}</div>
+          </div>
+          <span class="pill ${esc(p.color)}">${esc(p.status_label)}</span>
+        </div>
+      `).join("");
+
+      const recWrap = document.getElementById("recoveryWrap");
+      const recList = document.getElementById("recoveryList");
+      if (data.recovery_playbook && data.recovery_playbook.length > 0) {
+        recWrap.style.display = "block";
+        recList.innerHTML = `
+          <div class="card urgent">
+            <h3>Follow these steps from your phone (not this computer)</h3>
+            <ol>${data.recovery_playbook.map(s => `<li><strong>${esc(s.headline)}</strong> — ${esc(s.detail)}</li>`).join("")}</ol>
+          </div>
+        `;
+      } else {
+        recWrap.style.display = "none";
+      }
+
+      const actWrap = document.getElementById("actionsWrap");
+      const actList = document.getElementById("actionsList");
+      const items = [
+        ...(data.recent_vault_alerts || []).map(a => ({
+          urgent: a.severity === "critical",
+          title: a.title,
+          summary: a.plain_summary,
+          steps: [a.action],
+          detail: a.technical_detail,
+        })),
+        ...(data.radar_findings || []).map(f => ({
+          urgent: f.urgency === "urgent",
+          title: `${f.title} (${f.device_label})`,
+          summary: f.plain_summary,
+          steps: f.steps || [],
+          detail: f.technical_detail,
+        })),
+      ];
+      if (items.length > 0) {
+        actWrap.style.display = "block";
+        actList.innerHTML = items.map(it => `
+          <div class="card ${it.urgent ? "urgent" : ""}">
+            <h3>${esc(it.title)}</h3>
+            <p>${esc(it.summary)}</p>
+            <ol>${it.steps.map(st => `<li>${esc(st)}</li>`).join("")}</ol>
+            ${it.detail ? `<details><summary>Show technical details</summary><code>${esc(it.detail)}</code></details>` : ""}
+          </div>
+        `).join("");
+      } else {
+        actWrap.style.display = "none";
+      }
+    }
+
+    async function loadStatus() {
+      const resp = await fetch("/api/status", {
+        headers: { "Authorization": "Bearer " + token }
+      });
+      if (resp.ok) render(await resp.json());
+    }
+
+    document.getElementById("rescanBtn").onclick = async () => {
+      const btn = document.getElementById("rescanBtn");
+      btn.disabled = true;
+      btn.textContent = "Checking your home devices...";
+      try {
+        const resp = await fetch("/api/rescan", {
+          method: "POST",
+          headers: { "Authorization": "Bearer " + token }
+        });
+        if (resp.ok) render(await resp.json());
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Check Home & Updates Now";
+      }
+    };
+
+    loadStatus();
+  </script>
+</body>
+</html>
