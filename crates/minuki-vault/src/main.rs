@@ -111,7 +111,23 @@ fn main() -> ExitCode {
 }
 
 fn run_watch_loop(mode: ContainmentMode, poll_interval: Duration) -> Result<(), String> {
-    let canaries = plant_default_canaries()?;
+    // Apply OS-level anti-tamper self-defense (Linux PR_SET_DUMPABLE=0 / Windows Process DACL)
+    let _sd = minuki_selfdefense::process::harden_current_process();
+    let self_exe = std::env::current_exe().ok();
+    let startup_sha256 = minuki_selfdefense::integrity::compute_self_exe_sha256().unwrap_or_default();
+
+    let cfg_dir = directories::ProjectDirs::from("tools", "tirion", "minuki")
+        .map(|d| d.config_dir().to_path_buf())
+        .ok_or_else(|| "cannot resolve Minuki config dir".to_string())?;
+    let hmac_key = minuki_selfdefense::integrity::load_or_create_hmac_key(
+        &cfg_dir.join("selfdefense.key"),
+    )?;
+    let run_dir = cfg_dir.join("run");
+    let signal_guard = minuki_selfdefense::signal_guard::SignalGuard::install(
+        run_dir.join("minuki-vault.shutdown.token"),
+    )?;
+
+    let mut canaries = plant_default_canaries()?;
     let real_vaults = discover_real_vault_paths();
 
     let mut watch_dirs: HashSet<PathBuf> = HashSet::new();
@@ -151,10 +167,47 @@ fn run_watch_loop(mode: ContainmentMode, poll_interval: Duration) -> Result<(), 
 
     let mut engine = CorrelationEngine::new();
     let mut seen_alerts: HashSet<(u32, String)> = HashSet::new();
+    let mut last_self_check_secs: u64 = 0;
 
     loop {
         let now = now_unix_secs();
         engine.prune(now);
+
+        // 0. Self-defense checks: authenticated signal trap, peer heartbeat, binary & canary integrity
+        match signal_guard.poll() {
+            minuki_selfdefense::signal_guard::SignalAction::Continue => {}
+            minuki_selfdefense::signal_guard::SignalAction::AuthorizedShutdown => {
+                println!("Minuki Vault Guard received authorized shutdown token; exiting cleanly.");
+                return Ok(());
+            }
+            minuki_selfdefense::signal_guard::SignalAction::TamperDetected(tamper) => {
+                eprintln!("[MINUKI SELF-DEFENSE] {} — {}", tamper.title, tamper.plain_summary);
+            }
+        }
+        if now.saturating_sub(last_self_check_secs) >= 5 {
+            last_self_check_secs = now;
+            let _ = minuki_selfdefense::watchdog::write_heartbeat(
+                &run_dir,
+                "minuki-vault",
+                &startup_sha256,
+                &hmac_key,
+            );
+            if let Some(exe) = &self_exe {
+                if let Err(tamper) =
+                    minuki_selfdefense::watchdog::verify_binary_unchanged(exe, &startup_sha256)
+                {
+                    eprintln!("[MINUKI SELF-DEFENSE] {} — {}", tamper.title, tamper.plain_summary);
+                }
+            }
+            let canary_paths: Vec<PathBuf> = canaries.files.iter().map(|c| c.path.clone()).collect();
+            if let Err(tamper) = minuki_selfdefense::watchdog::check_canaries_present(&canary_paths) {
+                eprintln!("[MINUKI SELF-DEFENSE] {} — {}", tamper.title, tamper.plain_summary);
+                // Automatically self-heal deleted canaries!
+                if let Ok(healed) = plant_default_canaries() {
+                    canaries = healed;
+                }
+            }
+        }
 
         // 1. Drain any filesystem access/open/modify events from `notify`
         let mut fs_triggered = false;

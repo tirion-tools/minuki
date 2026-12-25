@@ -9,6 +9,7 @@ description = "Silent post-execution infostealer containment: canary credential 
 [dependencies]
 clap = { workspace = true }
 directories = "6"
+minuki-selfdefense = { path = "../minuki-selfdefense" }
 notify = "8"
 serde = { workspace = true }
 serde_json = { workspace = true }

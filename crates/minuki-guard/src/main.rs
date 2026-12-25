@@ -88,6 +88,8 @@ fn main() -> ExitCode {
             quarantine_secs,
             no_sandbox,
         } => {
+            // Apply OS-level self-defense (Linux PR_SET_DUMPABLE=0 / Windows restrictive Process DACL)
+            let _sd = minuki_selfdefense::process::harden_current_process();
             let cfg = GuardConfig {
                 quarantine_ttl: Duration::from_secs(quarantine_secs.clamp(5, 300)),
                 allow_domains,
