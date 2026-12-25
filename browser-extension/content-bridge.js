@@ -364,14 +364,26 @@
       if (ccField) {
         sensitivePage = true;
         if (!iframeSwapWarned && window.top === window) {
+          const LEGIT_PAYMENT_IFRAME_HOSTS = new Set([
+            "js.stripe.com",
+            "checkoutshopper-live.adyen.com",
+            "assets.braintreegateway.com",
+          ]);
           const iframes = document.querySelectorAll("iframe[src]");
           for (const frame of iframes) {
-            const src = String(frame.getAttribute("src") || "").toLowerCase();
+            const rawSrc = String(frame.getAttribute("src") || "");
+            let parsed = null;
+            try {
+              parsed = new URL(rawSrc, location.href);
+            } catch {
+              continue;
+            }
+            const host = parsed.hostname.toLowerCase();
             const isLegitPayFrame =
-              src.includes("js.stripe.com") ||
-              src.includes("checkoutshopper-live.adyen.com") ||
-              src.includes("assets.braintreegateway.com") ||
-              src.includes("paypal.com/smart/buttons");
+              (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+              (LEGIT_PAYMENT_IFRAME_HOSTS.has(host) ||
+                ((host === "paypal.com" || host.endsWith(".paypal.com")) &&
+                  parsed.pathname.toLowerCase().startsWith("/smart/buttons")));
             if (isLegitPayFrame) {
               const cs = getComputedStyle(frame);
               const hidden =
@@ -386,7 +398,10 @@
                   summary:
                     "This page hid its real payment provider frame and placed a separate credit card form on top — a classic credit card skimmer trick.",
                   action: "Do not enter your card number here. Close this tab or call the store.",
-                  technical_detail: `hidden_payment_iframe=${src.slice(0, 120)}`,
+                  technical_detail: `hidden_payment_iframe=${parsed.origin}${parsed.pathname}`.slice(
+                    0,
+                    120
+                  ),
                 });
                 break;
               }
