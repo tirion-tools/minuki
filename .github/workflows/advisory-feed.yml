@@ -1,0 +1,68 @@
+name: Consumer Advisory Feed
+
+on:
+  schedule:
+    # Fast-lane refresh every 6 hours (Apple gdmf, Chrome, Firefox, CISA KEV consumer watchlist)
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "advisories/curated.json"
+
+permissions:
+  contents: write
+
+jobs:
+  publish-advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Collect fast-lane advisories and merge curated advisories
+        run: |
+          python3 scripts/build_advisory_feed.py \
+            --curated advisories/curated.json \
+            --output dist/minuki-advisories-v1.json \
+            --triage-report dist/kev-triage.json
+
+      - name: Build minuki-radar signer & verifier
+        run: cargo build --release -p minuki-radar
+
+      - name: Sign and verify minuki-advisories-v1.json with Ed25519
+        env:
+          MINUKI_RELEASE_SIGNING_KEY: ${{ secrets.MINUKI_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MINUKI_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "MINUKI_RELEASE_SIGNING_KEY secret is not configured; skipping release upload."
+            exit 0
+          fi
+          target/release/minuki-radar sign-feed \
+            --input dist/minuki-advisories-v1.json \
+            --output-sig dist/minuki-advisories-v1.json.sig
+
+      - name: Publish rolling signed feed release (advisories-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ ! -f dist/minuki-advisories-v1.json.sig ]; then
+            echo "No signature generated; skipping release upload."
+            exit 0
+          fi
+          if gh release view advisories-latest >/dev/null 2>&1; then
+            gh release upload advisories-latest \
+              dist/minuki-advisories-v1.json \
+              dist/minuki-advisories-v1.json.sig \
+              --clobber
+          else
+            gh release create advisories-latest \
+              dist/minuki-advisories-v1.json \
+              dist/minuki-advisories-v1.json.sig \
+              --title "Minuki Signed Consumer Advisory Feed (Rolling)" \
+              --notes "Automated 6-hourly Ed25519-signed static consumer advisory feed for \`minuki-radar\`. Zero telemetry; all matching runs locally." \
+              --prerelease
+          fi
