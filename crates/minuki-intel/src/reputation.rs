@@ -315,6 +315,202 @@ fn looks_like_skimmer_host(dest_host: &str, page_registrable: &str) -> bool {
     false
 }
 
+/// Detect `RTCGnaw`-style blockchain smart-contract skimmer RPC calls made from a retail checkout
+/// (`eth_call` / `eth_getStorageAt` / `eth_getCode` or requests to public BNB/Ethereum/Polygon/Sepolia RPCs).
+pub fn is_blockchain_skimmer_rpc(destination_url: &str, payload: &str) -> bool {
+    let payload_l = payload.to_ascii_lowercase();
+    let has_rpc_method = payload_l.contains("\"eth_call\"")
+        || payload_l.contains("\"eth_getstorageat\"")
+        || payload_l.contains("\"eth_getcode\"")
+        || payload_l.contains("\"eth_getlogs\"");
+
+    let host_l = Url::parse_with_refusal(destination_url)
+        .map(|u| u.host.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    const RPC_HOST_FRAGMENTS: &[&str] = &[
+        "bsc-dataseed",
+        "binance.org",
+        "sepolia",
+        "polygon-rpc",
+        "infura.io",
+        "alchemy.com",
+        "ankr.com",
+        "llamarpc.com",
+        "publicnode.com",
+        "cloudflare-eth.com",
+        "quicknode.pro",
+        "drpc.org",
+        "flashbots.net",
+        "rpc.ankr.com",
+    ];
+    let is_rpc_host = RPC_HOST_FRAGMENTS.iter().any(|f| host_l.contains(f));
+    has_rpc_method || is_rpc_host
+}
+
+/// Assessment of WebRTC (`RTCPeerConnection` / `RTCDataChannel` / STUN/TURN) activity on a checkout page
+/// (catches `KghRtc` / `QuickFetch` / `RTCGnaw` WebRTC exfiltration even when card bytes are encrypted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRtcAssessment {
+    pub should_block: bool,
+    pub turn_credential_smuggling: bool,
+    pub ice_hosts: Vec<String>,
+    pub alert: Option<PlainAlert>,
+}
+
+/// Evaluate WebRTC activity (`RTCPeerConnection` config or `RTCDataChannel.send`) triggered while
+/// a page is in Sensitive Form Mode (payment card inputs active).
+pub fn assess_webrtc_checkout(
+    page_url: &str,
+    ice_urls: &[String],
+    ice_usernames: &[String],
+    data_channel_payload_len: usize,
+    psl: &Psl,
+) -> WebRtcAssessment {
+    let page_reg = Url::parse_with_refusal(page_url)
+        .map(|u| {
+            let r = psl.registrable(&u.host);
+            if r.is_empty() { u.host } else { r }
+        })
+        .unwrap_or_default();
+
+    let mut ice_hosts = Vec::new();
+    for raw in ice_urls {
+        let stripped = raw
+            .trim()
+            .trim_start_matches("turns:")
+            .trim_start_matches("turn:")
+            .trim_start_matches("stuns:")
+            .trim_start_matches("stun:")
+            .trim_start_matches("//");
+        let host_port = stripped.split(['?', '/']).next().unwrap_or(stripped);
+        let host = host_port.split(':').next().unwrap_or(host_port).to_ascii_lowercase();
+        if !host.is_empty() {
+            ice_hosts.push(host);
+        }
+    }
+
+    // TURN/STUN username smuggling (`KghRtc` encodes card/CVV chunks in TURN `username` field!)
+    let turn_credential_smuggling = ice_usernames
+        .iter()
+        .any(|u| u.len() >= 24 || crate::clickfix::is_high_entropy_ciphertext_blob(u));
+
+    let store_label = if page_reg.is_empty() {
+        "this checkout".to_string()
+    } else {
+        page_reg.clone()
+    };
+
+    WebRtcAssessment {
+        should_block: true,
+        turn_credential_smuggling,
+        ice_hosts: ice_hosts.clone(),
+        alert: Some(PlainAlert {
+            title: "Blocked a hidden WebRTC credit card skimmer on this page".to_string(),
+            summary: format!(
+                "A script on {store_label} tried to open a hidden peer-to-peer WebRTC channel while payment card fields were active. Card skimmers use WebRTC to sneak card details past normal browser checks."
+            ),
+            action: "Do not complete checkout here. Close this tab or pay with PayPal/Apple Pay.".to_string(),
+            technical_detail: format!(
+                "page_etld1={page_reg} webrtc_ice_hosts={} turn_smuggling={turn_credential_smuggling} dc_bytes={data_channel_payload_len}",
+                ice_hosts.join(",")
+            ),
+        }),
+    }
+}
+
+/// Assessment of a script reading `.value` from a credit-card `<input>` field.
+/// Catches compromised third-party supply-chain scripts (`jsDelivr`, chat widgets, accessibility
+/// widgets, `CompatSkim`/`Payhijack`/`ChatSDK`/`MasB`) BEFORE they encrypt or exfiltrate the card!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardReaderAssessment {
+    pub suspicious: bool,
+    pub script_host: String,
+    pub script_registrable: String,
+    pub shared_cdn_abuse: bool,
+    pub alert: Option<PlainAlert>,
+}
+
+pub fn assess_card_reader_script(
+    page_url: &str,
+    script_url: &str,
+    allowlist: &PaymentAllowlist,
+    psl: &Psl,
+) -> CardReaderAssessment {
+    let page_reg = Url::parse_with_refusal(page_url)
+        .map(|u| {
+            let r = psl.registrable(&u.host);
+            if r.is_empty() { u.host } else { r }
+        })
+        .unwrap_or_default();
+
+    let Ok(parsed_script) = Url::parse_with_refusal(script_url) else {
+        return CardReaderAssessment {
+            suspicious: false,
+            script_host: String::new(),
+            script_registrable: String::new(),
+            shared_cdn_abuse: false,
+            alert: None,
+        };
+    };
+
+    let script_host = parsed_script.host;
+    let script_reg = {
+        let r = psl.registrable(&script_host);
+        if r.is_empty() {
+            script_host.clone()
+        } else {
+            r
+        }
+    };
+
+    if (!page_reg.is_empty() && script_reg == page_reg)
+        || allowlist.is_trusted_payment_domain(&script_reg)
+    {
+        return CardReaderAssessment {
+            suspicious: false,
+            script_host,
+            script_registrable: script_reg,
+            shared_cdn_abuse: false,
+            alert: None,
+        };
+    }
+
+    const SHARED_CDN_HOSTS: &[&str] = &[
+        "jsdelivr.net",
+        "unpkg.com",
+        "githubusercontent.com",
+        "cdnjs.cloudflare.com",
+        "rawgit.com",
+        "githack.com",
+        "statically.io",
+    ];
+    let shared_cdn_abuse = SHARED_CDN_HOSTS.contains(&script_reg.as_str());
+
+    let store_label = if page_reg.is_empty() {
+        "this store".to_string()
+    } else {
+        page_reg.clone()
+    };
+
+    CardReaderAssessment {
+        suspicious: true,
+        script_host: script_host.clone(),
+        script_registrable: script_reg.clone(),
+        shared_cdn_abuse,
+        alert: Some(PlainAlert {
+            title: "Warning — An outside script just read your payment card field".to_string(),
+            summary: format!(
+                "A third-party script loaded from {script_host} (not {store_label} or a recognized payment processor) read the card number you typed."
+            ),
+            action: "Stop and do not submit this payment form. Use PayPal/Apple Pay or call the store instead.".to_string(),
+            technical_detail: format!(
+                "page_etld1={page_reg} reader_host={script_host} reader_etld1={script_reg} shared_cdn={shared_cdn_abuse}"
+            ),
+        }),
+    }
+}
+
 /// Navigation safety verdict for a URL (top-level page or clicked link).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
