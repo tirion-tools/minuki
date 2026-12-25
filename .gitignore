@@ -2,6 +2,8 @@
 /fuzz/target
 /crates/minuki-wasm-sh/target
 /crates/minuki-wasm-js/target
+/crates/minuki-wasm-browser/target
+/browser-extension/wasm/
 /fuzz/artifacts
 /fuzz/corpus
 **/*.rs.bk

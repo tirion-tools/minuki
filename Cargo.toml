@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/libminuki",
+    "crates/minuki-intel",
     "crates/minuki-cli",
     "crates/minuki-sandbox",
     "crates/minuki-guard",
@@ -10,6 +11,7 @@ exclude = [
     "fuzz",
     "crates/minuki-wasm-sh",
     "crates/minuki-wasm-js",
+    "crates/minuki-wasm-browser",
 ]
 
 [workspace.package]
