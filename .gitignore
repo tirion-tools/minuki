@@ -9,6 +9,8 @@
 **/*.rs.bk
 *.profraw
 .DS_Store
+__pycache__/
+*.pyc
 
 # Debug dumps written by minusone JS backend in debug builds
 crates/minuki-cli/debug/
