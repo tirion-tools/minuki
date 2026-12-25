@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: wasm32-wasip1
+          targets: wasm32-wasip1,wasm32-unknown-unknown
       - name: Check libminuki without default JS feature (offline consumer build)
         env:
           RUSTFLAGS: "-D warnings"
@@ -29,6 +29,18 @@ jobs:
         run: |
           cargo test --release --workspace
           cargo test --release --workspace --all-features
+      - name: Build and test Minuki Browser Shield Wasm (wasm32-unknown-unknown)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --manifest-path crates/minuki-wasm-browser/Cargo.toml --release
+          ./browser-extension/build.sh
+          node --check browser-extension/background.js
+          node --check browser-extension/wasm-bridge.js
+          node --check browser-extension/content-main.js
+          node --check browser-extension/content-bridge.js
+          node --check browser-extension/popup.js
+          node browser-extension/test-wasm.mjs
       - name: Run release latency benchmark (< 1 ms p99 gate) & variation suite
         run: cargo test --release -p libminuki --test bench_latency --test variations -- --nocapture
       - name: Verify Ubuntu .deb packaging script
@@ -48,10 +60,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-wasip1
-      - name: Verify Windows libminuki, minuki-cli, and minuki-guard (warnings denied)
+      - name: Verify Windows libminuki, minuki-intel, minuki-cli, and minuki-guard (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --release -p libminuki -p minuki-cli -p minuki-guard
+        run: cargo test --release -p libminuki -p minuki-intel -p minuki-cli -p minuki-guard
       - name: Verify Windows Inno Setup installer compilation
         shell: pwsh
         run: |
