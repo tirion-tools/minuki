@@ -8,11 +8,11 @@ description = "Offline domain reputation, Ed25519-signed binary blocklist, check
 
 [dependencies]
 base64 = { workspace = true }
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 flate2 = { workspace = true }
 maillookalike = { git = "https://github.com/tirion-tools/libmaillookalike.git", tag = "v0.2.0", features = ["serde"] }
 serde = { workspace = true }
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 unicode-normalization = { workspace = true }
 
 [dev-dependencies]
