@@ -109,11 +109,16 @@ pub fn sign_feed_with_pkcs8_b64(
     // Ensure input is valid schema v1 JSON before signing.
     let _ = AdvisoryFeed::load_unsigned(&raw).map_err(|e| e.to_string())?;
 
-    let pkcs8 = base64::engine::general_purpose::STANDARD
+    let key_bytes = base64::engine::general_purpose::STANDARD
         .decode(pkcs8_b64.trim())
-        .map_err(|e| format!("decode PKCS#8 signing key: {e}"))?;
-    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8)
-        .map_err(|_| "invalid Ed25519 PKCS#8 signing key".to_string())?;
+        .map_err(|e| format!("decode Ed25519 signing key: {e}"))?;
+    let kp = if key_bytes.len() == 32 {
+        Ed25519KeyPair::from_seed_unchecked(&key_bytes)
+            .map_err(|_| "invalid 32-byte Ed25519 signing seed".to_string())?
+    } else {
+        Ed25519KeyPair::from_pkcs8(&key_bytes)
+            .map_err(|_| "invalid Ed25519 PKCS#8 signing key".to_string())?
+    };
 
     let mut msg = Vec::with_capacity(ADVISORY_SIGNATURE_DOMAIN.len() + raw.len());
     msg.extend_from_slice(ADVISORY_SIGNATURE_DOMAIN);
