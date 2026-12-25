@@ -1,0 +1,20 @@
+[package]
+name = "minuki-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Unified calm plain-English Consumer Shield dashboard aggregating Clipboard Guard, Browser Shield, Password Vault, Home Device Patch Radar, and Self-Defense"
+
+[dependencies]
+base64 = { workspace = true }
+clap = { workspace = true }
+directories = "6"
+minuki-intel = { path = "../minuki-intel" }
+minuki-radar = { path = "../minuki-radar" }
+minuki-selfdefense = { path = "../minuki-selfdefense" }
+minuki-vault = { path = "../minuki-vault" }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+subtle = "2"

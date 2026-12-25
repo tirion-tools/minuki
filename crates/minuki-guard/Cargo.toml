@@ -17,6 +17,7 @@ posix-sandbox = ["dep:minuki-sandbox"]
 [dependencies]
 libminuki = { workspace = true, default-features = false }
 minuki-sandbox = { path = "../minuki-sandbox", default-features = false, features = ["posix"], optional = true }
+minuki-selfdefense = { path = "../minuki-selfdefense" }
 clap = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
