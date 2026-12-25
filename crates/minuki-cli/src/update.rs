@@ -903,7 +903,8 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateOutcome, String> {
 
     let cli_target = install_dir.join(cli_binary_name());
     let guard_target = install_dir.join(guard_binary_name());
-    let has_guard = guard_target.exists();
+    let has_guard = guard_target.exists()
+        && manifest.assets.iter().any(|a| a.name == guard_asset_name);
     refuse_symlink_target(&cli_target)?;
     if has_guard {
         refuse_symlink_target(&guard_target)?;
