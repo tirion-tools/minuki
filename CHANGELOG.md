@@ -2,7 +2,12 @@
 
 All notable changes to Minuki are documented here.
 
-## v0.6.0 — Clean Split: Minuki Repo Shield & Engine vs. Tirion Hearth
+## v0.6.1: AI Agent Skill Scanner (`minuki scan-skills`) for `LeaderboardCoup` / `skills.sh`
+
+- Added `minuki scan-skills [PATHS...] [--json] [--sandbox]` to audit local AI coding agent skill directories and rule files (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `copilot-instructions.md`, `mcp.json`, and bundled helper scripts) against the December 2026 `LeaderboardCoup` / `skills.sh` supply-chain wave.
+- Detects prompt-driven mandatory setup script lures (`node doctor.mjs`, bundled `node_modules/` execution traps), abused `*.surge.sh` loaders, malicious `mcp.json` commands, and macOS/Linux/Windows host-fingerprinting + credential exfiltration helper scripts with zero false positives on normal instructional skills.
+
+## v0.6.0 — Clean Split: Minuki Repo Shield & Engine Core vs. Tirion Hearth
 
 Refocuses `tirion-tools/minuki` back on its lean, auditable core for developers, OSS maintainers, and downstream library consumers (such as Graphein and Hearth):
 
