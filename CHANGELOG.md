@@ -2,6 +2,14 @@
 
 All notable changes to Minuki are documented here.
 
+## v0.6.0 — Clean Split: Minuki Repo Shield & Engine vs. Tirion Hearth
+
+Refocuses `tirion-tools/minuki` back on its lean, auditable core for developers, OSS maintainers, and downstream library consumers (such as Graphein and Hearth):
+
+- **Split consumer protection into [`tirion-tools/hearth`](https://github.com/tirion-tools/hearth):** Browser Shield (`browser-extension/` + Wasm), offline clipboard daemon, infostealer canary vault + `LOLRMM` scam guard, home device update radar, desktop dashboard, self-defense, and consumer `.deb`/`.exe` installers now live in **Tirion Hearth**, depending cleanly on `libminuki` and `libmaillookalike`.
+- **Lean `minuki` workspace:** Retains `libminuki`, `minuki-sandbox` (Tier 2 air-gapped Wasm honey-sandbox), `minuki-cli` (GitHub Repo Shield Action, shell `Enter`-key pre-exec hooks, Ed25519 self-updater), fuzzing, and threat-watch automation.
+- **`minuki update` compatibility:** Gracefully upgrades CLI-only installs even if a prior consumer `minuki-guard` binary was present locally.
+
 ## v0.5.0 — Minuki Consumer Shield (Browser Shield, Home Device Radar, Vault Guard & Self-Defense)
 
 Expands Minuki into a complete 4-pillar offline Consumer Shield for Linux, Windows, and portable MV3 browsers (Chrome, Edge, Brave, Firefox, Safari macOS/iOS):
