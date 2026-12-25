@@ -2,6 +2,25 @@
 
 All notable changes to Minuki are documented here.
 
+## v0.5.0 — Minuki Consumer Shield (Browser Shield, Home Device Radar, Vault Guard & Self-Defense)
+
+Expands Minuki into a complete 4-pillar offline Consumer Shield for Linux, Windows, and portable MV3 browsers (Chrome, Edge, Brave, Firefox, Safari macOS/iOS):
+
+- **Pillar 1 — Offline Threat Intelligence & Portable MV3 Browser Shield (`minuki-intel`, `minuki-wasm-browser`, `browser-extension/`):**
+  - Built directly on pure-Rust [`tirion-tools/libmaillookalike v0.2.0`](https://github.com/tirion-tools/libmaillookalike) (Mozilla Public Suffix List, strict WHATWG URL parsing, Chromium 156 IDN spoof checks, lookalikes, redirector unwrapping).
+  - Unified Ed25519-signed compact binary blocklist format (`TBLK\x01`, `ed25519-dalek 3.0`, SHA-256 8-byte sorted table, `~2^-64` FP rate, Rust & C++20 compatible).
+  - Zero-tooling pure-Rust `wasm32-unknown-unknown` browser engine (`~736 KiB` gzipped, `~0.04 ms` per navigation check) blocking Checkout Magecart credit-card skimmers (`fetch`, `XHR`, `sendBeacon`, `WebSocket`, `Image.src`, `form.submit`), Fake-CAPTCHA ClickFix clipboard hijacks, and look-alike/IDN phishing sites with zero cloud telemetry.
+- **Pillar 2 — Unprivileged Home Device & Urgent Patch Radar (`minuki-radar` + 6-hourly signed advisory feed):**
+  - Fingerprints local PC OS/browsers, passive mDNS devices (Apple iOS/iPadOS/macOS, HomeKit, Sonos, printers), and surgical read-only private-LAN services (SSH Dropbear/OpenSSH banners, Telnet, HTTP `Boa`/`GoAhead`/router titles, RTSP cameras, router DNS `version.bind` `dnsmasq`, SSRF-guarded UPnP IGD port forwards).
+  - Pre-emptive zero-day posture rules (exposed router SSH/Telnet, risky UPnP forwards, unauthenticated RTSP, abandoned web servers) plus 6-hourly two-lane Ed25519-signed consumer advisory feed (`advisories-latest`).
+- **Pillar 3 — Silent Post-Execution Infostealer Containment (`minuki-vault`):**
+  - Plants realistic non-destructive decoy canary tripwires (SQLite 3 `Login Data`/`Cookies`, AWS, SSH, wallet) alongside real Chrome/Brave/Edge/Firefox/SSH/AWS vault protection and strict canonical-path allowlisting.
+  - Process-attributed endpoint egress correlation (Linux `procfs`, Windows `GetExtendedTcpTable` — zero router access, zero kernel driver, zero firewall popups), honest 3-step phone recovery playbook when real vaults are touched, and anti-brick safe containment (`monitor` / `enforce`).
+- **Pillar 4 — Antivirus Self-Defense, Calm Desktop Dashboard & Updated Installers (`minuki-selfdefense`, `minuki-desktop`):**
+  - OS self-defense: Linux `prctl(PR_SET_DUMPABLE, 0)` + `PR_SET_NO_NEW_PRIVS` + auto-resurrecting `systemd` units (`Restart=always`, `RestartSec=1`); Windows Protected Process DACL (`SetSecurityInfo`) stripping `PROCESS_TERMINATE` / `PROCESS_VM_WRITE`; HMAC-SHA256 anti-tamper config with anti-rollback; authenticated `SIGTERM`/`SIGHUP` signal trap; mutual watchdog and canary self-healing.
+  - Calm plain-English loopback-only dashboard (`minuki-desktop`, `127.0.0.1`, 256-bit Bearer token, strict DNS-rebinding & CSRF defenses, zero Electron bloat).
+  - Ubuntu `.deb`, Windows Inno Setup `.exe`, and `minuki-browser-shield-v0.5.0.zip` packaged, SHA-256 hashed, SLSA attested, and Ed25519 manifest-signed in release CI.
+
 ## v0.4.2 — GitHub Marketplace Metadata & Rate-Limit-Free Update Discovery
 
 - Shortened `action.yml` `description` to 123 characters to satisfy the GitHub Marketplace 125-character limit.

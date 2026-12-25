@@ -930,7 +930,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libminuki"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "base64",
  "criterion",
@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "minuki-cli"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "base64",
  "clap",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "minuki-desktop"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "base64",
  "clap",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "minuki-guard"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "clap",
  "libminuki",
@@ -1089,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "minuki-intel"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "minuki-radar"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "base64",
  "clap",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "minuki-sandbox"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "libminuki",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "minuki-selfdefense"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "base64",
  "libc",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "minuki-vault"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "clap",
  "directories",
