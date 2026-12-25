@@ -1,0 +1,21 @@
+[package]
+name = "minuki-radar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Unprivileged home device fingerprinter and urgent security patch radar (PC, Apple/iOS, routers, Dropbear/OpenSSH, UPnP, cameras, baby monitors)"
+
+[dependencies]
+base64 = { workspace = true }
+clap = { workspace = true }
+mdns-sd = "0.13"
+minuki-intel = { path = "../minuki-intel" }
+netdev = "0.31"
+ring = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+ureq = { workspace = true }
+url = { workspace = true }

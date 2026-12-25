@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/libminuki",
     "crates/minuki-intel",
+    "crates/minuki-radar",
     "crates/minuki-cli",
     "crates/minuki-sandbox",
     "crates/minuki-guard",
