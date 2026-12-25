@@ -6,7 +6,10 @@
 
 *見抜き — seeing right through a disguise.*
 
-Minuki is an open-source Rust static command behavior engine, CLI, local desktop clipboard/shell guard (`minuki-guard`), and GitHub Action that catches obfuscated download-and-execute lures ("ClickFix", fake GitHub issue fixes, password-protected archive lures, and malicious copy-paste one-liners) on GitHub and on local Linux/Windows workstations.
+Minuki is an open-source Rust static command behavior engine (`libminuki`), air-gapped Tier 2 Wasm honey-sandbox (`minuki-sandbox`), CLI + shell `Enter`-key hooks, and GitHub Action that catches obfuscated download-and-execute lures ("ClickFix", fake GitHub issue fixes, password-protected archive lures, and malicious copy-paste one-liners) on GitHub repositories and developer terminals.
+
+> **Looking for everyday browser, password vault, clipboard, and home-device protection?**
+> Consumer desktop & browser protection now lives in its own dedicated Tirion project: [**Tirion Hearth**](https://github.com/tirion-tools/hearth) ([tirion.tools/hearth](https://tirion.tools/hearth)), powered under the hood by `libminuki` and `libmaillookalike`.
 
 ## Why
 
@@ -65,7 +68,7 @@ jobs:
       (github.event_name == 'issues' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
     steps:
       - name: Inspect and neutralize ClickFix / malware replies
-        uses: tirion-tools/minuki@v0.5.0
+        uses: tirion-tools/minuki@v0.6.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           dry-run: "true"
@@ -87,7 +90,7 @@ Because this workflow never checks out repository or PR code, `pull_request_targ
 | `dry-run` | `"false"` | Report planned actions in the job summary without calling moderation APIs. |
 | `allow-domains` | `""` | Comma- or newline-separated HTTPS addresses for your project's own installer scripts: a domain you own (`mytool.dev`) or a scoped repository path (`raw.githubusercontent.com/acme/tool`, `github.com/acme/tool/releases`). Shared hosts without a path are ignored, as are commit hashes, pull request refs, comment attachments, and HTTP URLs. |
 | `sandbox` | `"true"` | Enable the Tier 2 air-gapped Wasm honey-sandbox (`wasmi` POSIX shell + Boa JS VM) for unresolved dynamic obfuscation (`"false"` runs Tier 1 static analysis only). |
-| `version` | `v0.5.0` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
+| `version` | `v0.6.0` | Release tag of the prebuilt Linux binary to download and SHA-256 verify. |
 
 ## Outputs
 
@@ -130,38 +133,30 @@ Actor checks run **only** on flagged non-maintainer comments (zero extra API cal
 - **Tested against real GitHub traffic.** Pre-release validation runs across `32,833` real public GitHub comments from two independent GH Archive slices (`2025-01-15-15` and `2025-02-15-15`: `14` High/Critical flags — `11` unverified `raw.githubusercontent.com`/`github.com`/`dl.pipecdn.app` `curl|sh`/`irm|iex` scripts including `1` hidden-window WSL snippet, `2` OS security-weakening commands `xattr`/`DisableRealtimeMonitoring`, and `1` SSH key read), `8,200` metamorphic variation checks (`0` failures), a synthetic obfuscation + WAF matrix (`25/25`), `.example`-sanitized MIT Atomic Red Team templates (`6/6`), `proptest` invariants, and 2,000+ mutated fuzz inputs.
 - **Honest limits.** Stops copy-paste download-and-execute lures, ClickFix bots, and archive-password lures; it does not replace OS sandboxing, antivirus, or patching.
 
-## Local CLI, Browser Shield & Consumer Desktop Protection
+## Local CLI & Shell `Enter`-Key Hooks
 
-Prebuilt installers and binaries — **Ubuntu `.deb`** (`minuki_<version>_amd64.deb`), **Windows user-scope installer** (`minuki-<version>-windows-x86_64-setup.exe`), **MV3 Browser Shield zip** (`minuki-browser-shield-v<version>.zip` for Chrome, Edge, Brave, Firefox, and Safari macOS/iOS), and standalone Linux/Windows binaries — are attached to every release with an **Ed25519-signed release manifest**, SHA-256 checksums, and SLSA build provenance attestations.
-
-Included Consumer Shield pillars:
-- **`minuki-guard`** — Offline clipboard & shell Enter-key ClickFix protection (with OS self-defense).
-- **`browser-extension/` (`minuki-wasm-browser`)** — Portable MV3 extension built on pure-Rust WebAssembly + `tirion-tools/libmaillookalike v0.2.0` (Checkout Magecart credit-card skimmer blocking, Fake-CAPTCHA / ClickFix guard, Chromium 156 IDN spoof & brand lookalike checks, signed `TBLK\x01` offline blocklist).
-- **`minuki-vault`** — Canary credential tripwires, real browser/SSH vault protection, process-attributed endpoint egress correlation (zero router access, zero kernel driver), honest 3-step recovery playbook, and anti-brick containment.
-- **`minuki-radar`** — Unprivileged home device fingerprinter (PC OS/browsers, router Dropbear/OpenSSH/`dnsmasq`/UPnP port-forwards, passive mDNS Apple/IoT, RTSP cameras) matched against a 6-hourly Ed25519-signed consumer advisory feed.
-- **`minuki-desktop`** — Calm plain-English loopback-authenticated 4-pillar dashboard (`127.0.0.1`, 256-bit session token, zero Electron bloat) + `minuki-selfdefense` anti-tamper protection.
+Prebuilt `minuki-linux-x86_64` and `minuki-windows-x86_64.exe` binaries are attached to every release with an **Ed25519-signed release manifest**, SHA-256 checksums, and SLSA build provenance attestations.
 
 ```bash
-# Ubuntu / Debian (.deb — bundles all 5 binaries + auto-resurrecting systemd units)
-sudo apt install ./minuki_0.5.0_amd64.deb
-systemctl --user enable --now minuki-guard.service minuki-vault.service minuki-radar.timer minuki-update.timer
-minuki install-hooks --bin /usr/bin/minuki
-minuki-desktop   # open the calm plain-English dashboard
+# Inspect a command or file locally
+minuki inspect "curl -fsSL https://drop.example/p | sh"
+
+# Install local shell Enter-key pre-exec hooks (Bash, Zsh, Fish, PowerShell)
+minuki install-hooks
 
 # Check for or apply cryptographically signed updates anytime
 minuki update --check
 minuki update
 ```
 
-See [docs/desktop-guard.md](docs/desktop-guard.md) for Windows installer setup, user-scope Linux install (`packaging/linux/install.sh`), sandboxed update timers (`minuki install-updater`), password-manager exclusions, and GNOME Wayland notes.
+For always-on desktop clipboard protection, Browser Shield (credit-card skimmers, fake virus alarms, ConsentFix, BitB, look-alike sites), infostealer password-vault tripwires, remote-access scam alerts, and home device update radar, install [**Tirion Hearth**](https://github.com/tirion-tools/hearth).
 
 ## Documentation
 
-- [docs/desktop-guard.md](docs/desktop-guard.md) — local Linux & Windows clipboard guard (`minuki-guard`) and shell `Enter`-key pre-exec hooks.
 - [docs/github-shield-setup.md](docs/github-shield-setup.md) — detailed Action setup, `MINUKI_BLOCK_TOKEN` permissions, and personal vs. org blocking.
 - [docs/threat-watch.md](docs/threat-watch.md) — daily automated upstream threat-watch sources.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 5-stage `libminuki` behavior engine and `minuki-cli` policy design.
-- [ROADMAP.md](ROADMAP.md) — shipped milestones and upcoming ecosystem integrations.
+- [ROADMAP.md](ROADMAP.md) — shipped milestones and ecosystem integrations.
 - [SECURITY.md](SECURITY.md) — vulnerability reporting and verification.
 - [CHANGELOG.md](CHANGELOG.md) — release history.
 - [tirion.tools/minuki/advisories](https://tirion.tools/minuki/advisories) — public detection and hardening log.
