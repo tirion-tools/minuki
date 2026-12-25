@@ -2,9 +2,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use minuki_vault::{
-    CanaryKind, ContainmentAction, ContainmentMode, CorrelationEngine, ExposureLevel,
-    IncidentSeverity, OriginRisk, ProcessClass, ProcessIdentity, VaultEvent, VaultEventKind,
-    VaultRuleId, VaultTargetKind, classify_process, contain_process, plant_canaries_in,
+    CanaryKind, CorrelationEngine, ExposureLevel, IncidentSeverity, OriginRisk, ProcessClass,
+    ProcessIdentity, VaultEvent, VaultEventKind, VaultRuleId, VaultTargetKind, classify_process,
 };
 
 #[test]
@@ -122,6 +121,8 @@ fn correlation_window_respects_60_second_boundary_and_stays_quiet_on_lan() {
 fn live_linux_open_fd_detection_and_safe_sigstop_containment_on_test_child() {
     use std::process::{Command, Stdio};
     use std::time::Duration;
+
+    use minuki_vault::{ContainmentAction, ContainmentMode, contain_process, plant_canaries_in};
 
     let dir = std::env::temp_dir().join(format!("minuki-vault-live-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
