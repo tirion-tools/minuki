@@ -8,6 +8,7 @@
 //! strict WHATWG URL parsing, Chromium 156 IDN spoof detection, lookalike analysis, and
 //! redirector unwrapping.
 
+pub mod advisory;
 pub mod blocklist;
 pub mod clickfix;
 pub mod reputation;
@@ -19,6 +20,11 @@ use flate2::read::GzDecoder;
 pub use maillookalike;
 pub use maillookalike::{Engine as LookalikeEngine, LinkLists, Psl};
 
+pub use advisory::{
+    ADVISORY_SIGNATURE_DOMAIN, AdvisoryEntry, AdvisoryError, AdvisoryFeed, AdvisoryMatch,
+    AdvisoryUrgency, DeviceFingerprint, InstalledSoftware, ObservedService, RadarFinding,
+    UpnpPortForward, builtin_baseline_feed, evaluate_devices,
+};
 pub use blocklist::{
     Blocklist, BlocklistBuilder, BlocklistError, BlocklistHit, Category, SIGNATURE_DOMAIN,
 };
