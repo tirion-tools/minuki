@@ -1,6 +1,6 @@
 //! OS-level process hardening against same-user malware tampering, debugging, and termination.
 
-use crate::{TamperAlert, TamperKind};
+use crate::TamperAlert;
 
 /// Summary of OS process self-defense measures applied at daemon startup.
 #[derive(Debug, Clone, Default)]
@@ -48,7 +48,7 @@ pub fn detect_debugger_attached() -> Option<TamperAlert> {
                     if let Ok(tpid) = rest.trim().parse::<u32>() {
                         if tpid != 0 {
                             return Some(TamperAlert::new(
-                                TamperKind::DebuggerAttached,
+                                crate::TamperKind::DebuggerAttached,
                                 format!("proc_self_status_tracer_pid={tpid}"),
                             ));
                         }
