@@ -644,7 +644,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libminuki"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64",
  "criterion",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "minuki-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64",
  "clap",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "minuki-sandbox"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "flate2",
  "libminuki",

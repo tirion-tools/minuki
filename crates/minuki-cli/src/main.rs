@@ -4,6 +4,7 @@ mod github;
 mod hooks;
 mod policy;
 mod reputation;
+mod skills;
 mod update;
 
 use std::env;
@@ -234,6 +235,21 @@ enum Commands {
         /// Print planned removals without modifying services/tasks
         #[arg(long)]
         dry_run: bool,
+    },
+
+    /// Scan local AI coding agent skills and rule files (SKILL.md, AGENTS.md, .cursorrules, mcp.json) for LeaderboardCoup / supply-chain malware
+    ScanSkills {
+        /// Optional file(s) or directory path(s) to scan (defaults to local agent skill folders and repo root)
+        #[arg(value_name = "PATH")]
+        paths: Vec<PathBuf>,
+
+        /// Emit structured JSON report
+        #[arg(long)]
+        json: bool,
+
+        /// Enable Tier 2 Wasm honey-sandbox for obfuscated helper scripts (requires `--features sandbox`)
+        #[arg(long)]
+        sandbox: bool,
     },
 
     /// Sign release assets into a verifiable Ed25519 manifest (used by release automation)
@@ -667,6 +683,51 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+
+        Commands::ScanSkills {
+            paths,
+            json,
+            sandbox,
+        } => {
+            let roots = if paths.is_empty() {
+                skills::discover_default_skill_roots()
+            } else {
+                paths
+            };
+            let report = skills::scan_skill_paths(&roots, sandbox);
+            if json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(s) => println!("{s}"),
+                    Err(err) => {
+                        eprintln!("minuki: failed to serialize skill scan report: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else if report.findings.is_empty() {
+                println!(
+                    "Clean: scanned {} AI agent skill/instruction file(s) across {} root(s); no suspicious skill lures found.",
+                    report.files_scanned,
+                    report.roots_scanned.len()
+                );
+            } else {
+                println!(
+                    "WARNING: found {} suspicious AI agent skill artifact(s) ({} file(s) scanned):",
+                    report.findings.len(),
+                    report.files_scanned
+                );
+                for f in &report.findings {
+                    println!("  - [{:?} / {:?}] {}", f.severity, f.verdict, f.path);
+                    for r in &f.rules {
+                        println!("      rule: {r}");
+                    }
+                }
+            }
+            if report.has_high_or_critical() {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
 
         Commands::SignManifest {
             tag,
