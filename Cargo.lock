@@ -1057,12 +1057,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "minuki-desktop"
+version = "0.4.2"
+dependencies = [
+ "base64",
+ "clap",
+ "directories",
+ "minuki-intel",
+ "minuki-radar",
+ "minuki-selfdefense",
+ "minuki-vault",
+ "ring",
+ "serde",
+ "serde_json",
+ "subtle",
+]
+
+[[package]]
 name = "minuki-guard"
 version = "0.4.2"
 dependencies = [
  "clap",
  "libminuki",
  "minuki-sandbox",
+ "minuki-selfdefense",
  "wayland-client",
  "wayland-protocols-wlr",
  "windows-sys 0.61.2",
@@ -1113,11 +1131,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "minuki-selfdefense"
+version = "0.4.2"
+dependencies = [
+ "base64",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "subtle",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "minuki-vault"
 version = "0.4.2"
 dependencies = [
  "clap",
  "directories",
+ "minuki-selfdefense",
  "notify",
  "procfs",
  "serde",
@@ -1689,6 +1722,26 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "signal-hook"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
 
 [[package]]
 name = "signature"
