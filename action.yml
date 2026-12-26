@@ -46,7 +46,7 @@ inputs:
   version:
     description: "Release tag to download (defaults to this action's pinned release tag); falls back to building from action source"
     required: false
-    default: "v0.6.1"
+    default: "v0.6.2"
 
 outputs:
   severity:
