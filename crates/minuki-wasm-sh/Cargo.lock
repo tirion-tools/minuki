@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "minuki-wasm-sh"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "base64",
  "brush-parser",

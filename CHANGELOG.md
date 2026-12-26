@@ -2,6 +2,11 @@
 
 All notable changes to Minuki are documented here.
 
+## v0.6.2: GPL-3.0-or-later Release
+
+- Publishes clean **GPL-3.0-or-later** signed release binaries, checksums, and GitHub Repo Shield Action following the license transition to GNU General Public License v3.0.
+- Includes `minuki scan-skills` (`LeaderboardCoup` / `skills.sh` AI agent skill scanner), `libminuki`, `minuki-sandbox`, and shell `Enter`-key guards.
+
 ## v0.6.1: AI Agent Skill Scanner (`minuki scan-skills`) for `LeaderboardCoup` / `skills.sh`
 
 - Added `minuki scan-skills [PATHS...] [--json] [--sandbox]` to audit local AI coding agent skill directories and rule files (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `copilot-instructions.md`, `mcp.json`, and bundled helper scripts) against the December 2026 `LeaderboardCoup` / `skills.sh` supply-chain wave.
